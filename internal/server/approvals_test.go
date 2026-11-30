@@ -1229,7 +1229,7 @@ func TestTurnEndAbandonsAnAutoApprovalBeforeDispatch(t *testing.T) {
 
 	next := approvalRecord("appr-2", session, "cmd b", 2000)
 	gw.set(user, next)
-	gw.blockList = make(chan struct{}) // held until the turn context ends
+	gw.blockList = make(chan struct{}) // first read is canceled by the turn end
 	entered := make(chan struct{})
 	var once sync.Once
 	gw.onList = func() { once.Do(func() { close(entered) }) }
@@ -1242,6 +1242,7 @@ func TestTurnEndAbandonsAnAutoApprovalBeforeDispatch(t *testing.T) {
 	}
 
 	turns.endTurn()
+	close(gw.blockList) // let the fallback re-read see the still-pending approval
 
 	waitFor(t, "the card for the abandoned automatic approval", func() bool {
 		body := rec.Body()

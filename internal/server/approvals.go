@@ -237,11 +237,6 @@ func (s *ApprovalService) autoResolveOrAsk(user string, p pendingApproval) {
 		// Settled elsewhere between the broadcast and this read; a resolved event
 		// is on its way, and a card now would be unanswerable.
 		return
-	case errors.Is(err, errNoLiveTurn), errors.Is(err, errTurnEnded):
-		// The turn ended before dispatch, so the approval is still pending and
-		// answerable. Publish directly: a gateway re-read would hold the turn's
-		// release for another round trip, and none of our writes settled it.
-		s.publishPending(p)
 	default:
 		// A failed or canceled write may still have settled the approval. Publish
 		// only while the gateway lists it; a write that never reached the gateway
