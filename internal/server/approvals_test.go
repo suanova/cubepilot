@@ -45,6 +45,9 @@ type gatewayStub struct {
 	// blockResolve, when non-nil, parks ResolveApproval until the channel is
 	// closed (or receives), holding a decision in flight.
 	blockResolve chan struct{}
+	// onList and blockList do the same for the pending read, before dispatch.
+	onList    func()
+	blockList chan struct{}
 }
 
 func (g *gatewayStub) set(user string, list ...ws.ApprovalRequested) {
@@ -56,13 +59,25 @@ func (g *gatewayStub) set(user string, list ...ws.ApprovalRequested) {
 	g.byUser[user] = list
 }
 
-func (g *gatewayStub) ListApprovals(_ context.Context, user string) ([]ws.ApprovalRequested, error) {
+func (g *gatewayStub) ListApprovals(ctx context.Context, user string) ([]ws.ApprovalRequested, error) {
 	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.listErr != nil {
-		return nil, g.listErr
+	listErr, hook, block := g.listErr, g.onList, g.blockList
+	approvals := append([]ws.ApprovalRequested(nil), g.byUser[user]...)
+	g.mu.Unlock()
+	if hook != nil {
+		hook()
 	}
-	return g.byUser[user], nil
+	if block != nil {
+		select {
+		case <-block:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if listErr != nil {
+		return nil, listErr
+	}
+	return approvals, nil
 }
 
 func (g *gatewayStub) ResolveApproval(ctx context.Context, user, approvalID, decision string) error {
@@ -805,6 +820,8 @@ type turnApprovalsStub struct {
 	armed        bool
 	turnID       uint64
 	autoInFlight int
+	ctx          context.Context
+	cancel       context.CancelFunc
 }
 
 func (s *turnApprovalsStub) TurnID(string, string) (uint64, bool) {
@@ -829,14 +846,17 @@ func (s *turnApprovalsStub) TurnArmed(string, string) bool {
 	return s.live && s.armed
 }
 
-func (s *turnApprovalsStub) BeginAutoApproval(string, string) (uint64, bool) {
+func (s *turnApprovalsStub) BeginAutoApproval(string, string) (uint64, context.Context, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.live || !s.armed {
-		return 0, false
+		return 0, nil, false
+	}
+	if s.ctx == nil {
+		s.ctx, s.cancel = context.WithCancel(context.Background())
 	}
 	s.autoInFlight++
-	return s.turnID, true
+	return s.turnID, s.ctx, true
 }
 
 func (s *turnApprovalsStub) EndAutoApproval(_ string, _ string, turnID uint64) {
@@ -848,11 +868,16 @@ func (s *turnApprovalsStub) EndAutoApproval(_ string, _ string, turnID uint64) {
 	s.autoInFlight--
 }
 
-// endTurn models releaseLive: the turn object is gone, and its mark with it.
+// endTurn models releaseLive: the turn object is gone, its mark is dropped, and
+// its context is canceled so an automatic decision that has not reached the
+// gateway gives up.
 func (s *turnApprovalsStub) endTurn() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.live, s.armed = false, false
+	if s.cancel != nil {
+		s.cancel()
+	}
 }
 
 func (s *turnApprovalsStub) isArmed() bool {
@@ -1151,12 +1176,12 @@ func TestAutoApproveFailureLeavesTheCardAnswerable(t *testing.T) {
 func TestReleaseLiveWaitsForInFlightAutoApproval(t *testing.T) {
 	const user, session = "alice", "agent:main:conv-1"
 	m := &gatewayConns{live: map[string]*liveTurn{}}
-	m.registerLive(user, session, nil)
+	m.registerLive(context.Background(), user, session, nil)
 	turnID, ok := m.TurnID(user, session)
 	if !ok || !m.ArmTurn(user, session, turnID) {
 		t.Fatal("could not arm the live turn")
 	}
-	leaseID, ok := m.BeginAutoApproval(user, session)
+	leaseID, leaseCtx, ok := m.BeginAutoApproval(user, session)
 	if !ok {
 		t.Fatal("could not reserve the automatic approval")
 	}
@@ -1165,6 +1190,11 @@ func TestReleaseLiveWaitsForInFlightAutoApproval(t *testing.T) {
 		m.releaseLive(user, session, &fakeGatewayClient{})
 		close(released)
 	}()
+	select {
+	case <-leaseCtx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("releaseLive did not cancel the in-flight automatic approval")
+	}
 	select {
 	case <-released:
 		t.Fatal("releaseLive returned while an automatic approval was in flight")
@@ -1178,6 +1208,47 @@ func TestReleaseLiveWaitsForInFlightAutoApproval(t *testing.T) {
 	}
 	if m.TurnArmed(user, session) {
 		t.Error("the turn survived releaseLive")
+	}
+}
+
+// TestTurnEndAbandonsAnAutoApprovalBeforeDispatch pins the boundary the lease
+// alone cannot: a decision parked on the pending read must not reach the gateway
+// once its turn ends, and the still-pending approval is published as a card.
+func TestTurnEndAbandonsAnAutoApprovalBeforeDispatch(t *testing.T) {
+	const user, session = "alice", "agent:main:conv-1"
+	gw := &gatewayStub{}
+	gw.set(user, approvalRecord("appr-1", session, "cmd a", 1000))
+	hub, svc := serviceWithGateway(t, gw, nil)
+	turns := &turnApprovalsStub{live: true}
+	svc.SetTurnApprovals(turns)
+	rec := openSyncStream(t, hub, session)
+
+	if _, _, err := svc.resolve(context.Background(), user, session, "appr-1", "allow-turn", false); err != nil {
+		t.Fatalf("arm the turn: %v", err)
+	}
+
+	next := approvalRecord("appr-2", session, "cmd b", 2000)
+	gw.set(user, next)
+	gw.blockList = make(chan struct{}) // held until the turn context ends
+	entered := make(chan struct{})
+	var once sync.Once
+	gw.onList = func() { once.Do(func() { close(entered) }) }
+
+	svc.RelayRequested(user, next)
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("the automatic decision never read the pending set")
+	}
+
+	turns.endTurn()
+
+	waitFor(t, "the card for the abandoned automatic approval", func() bool {
+		body := rec.Body()
+		return strings.Contains(body, "approval_pending") && strings.Contains(body, `"callId":"appr-2"`)
+	})
+	if got := gw.decisions(); len(got) != 1 || got[0] != user+"|appr-1|approve" {
+		t.Errorf("automatic decision reached the gateway after the turn ended: %v", got)
 	}
 }
 
@@ -1227,7 +1298,7 @@ func TestTurnApprovalDiesWithTheLiveTurn(t *testing.T) {
 	if _, ok := m.TurnID(user, session); ok {
 		t.Fatal("TurnID found a live turn when none was registered")
 	}
-	m.registerLive(user, session, nil)
+	m.registerLive(context.Background(), user, session, nil)
 	turnID, ok := m.TurnID(user, session)
 	if !ok {
 		t.Fatal("TurnID did not find the live turn")
@@ -1253,10 +1324,10 @@ func TestTurnApprovalDiesWithTheLiveTurn(t *testing.T) {
 func TestArmTurnRejectsAReplacedTurn(t *testing.T) {
 	const user, session = "alice", "agent:main:conv-1"
 	m := &gatewayConns{live: map[string]*liveTurn{}}
-	m.registerLive(user, session, nil)
+	m.registerLive(context.Background(), user, session, nil)
 	oldID, _ := m.TurnID(user, session)
 	m.releaseLive(user, session, &fakeGatewayClient{})
-	m.registerLive(user, session, nil)
+	m.registerLive(context.Background(), user, session, nil)
 	if m.ArmTurn(user, session, oldID) {
 		t.Error("ArmTurn armed the successor turn with the old turn id")
 	}

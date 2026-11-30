@@ -83,9 +83,10 @@ type TurnApprovals interface {
 	ArmTurn(user, sessionKey string, turnID uint64) bool
 	// TurnArmed reports whether the user's current live turn carries the mark.
 	TurnArmed(user, sessionKey string) bool
-	// BeginAutoApproval reserves an automatic decision against the current turn.
-	// The matching EndAutoApproval must be called on every path.
-	BeginAutoApproval(user, sessionKey string) (uint64, bool)
+	// BeginAutoApproval reserves an automatic decision against the current turn
+	// and returns the turn's context (canceled at turn end); callers must pair it
+	// with EndAutoApproval.
+	BeginAutoApproval(user, sessionKey string) (uint64, context.Context, bool)
 	EndAutoApproval(user, sessionKey string, turnID uint64)
 }
 
@@ -228,9 +229,7 @@ func (s *ApprovalService) autoResolveOrAsk(user string, p pendingApproval) {
 		s.publishPending(p)
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), approvalGatewayTimeout)
-	defer cancel()
-	_, _, err := s.resolve(ctx, user, p.SessionKey, p.ApprovalID, "approve", true)
+	_, _, err := s.resolve(context.Background(), user, p.SessionKey, p.ApprovalID, "approve", true)
 	switch {
 	case err == nil:
 		return
@@ -238,6 +237,16 @@ func (s *ApprovalService) autoResolveOrAsk(user string, p pendingApproval) {
 		// Settled elsewhere between the broadcast and this read; a resolved event
 		// is on its way, and a card now would be unanswerable.
 		return
+	case errors.Is(err, errNoLiveTurn), errors.Is(err, errTurnEnded):
+		// The turn ended before dispatch, so the approval is still pending and
+		// answerable. Publish directly: a gateway re-read would hold the turn's
+		// release for another round trip, and none of our writes settled it.
+		s.publishPending(p)
+	case errors.Is(err, context.Canceled):
+		// Canceled after the decision reached the gateway call: the gateway may
+		// have accepted it before the connection was canceled, so a card could be
+		// stale. Reload recovery lists the approval again if it is still open.
+		s.logf("approval %s: turn ended during auto-approve: %v; card suppressed", p.ApprovalID, err)
 	default:
 		// The gateway may have accepted the write and still returned an error
 		// (ctx/connection closed after the write). Publish only when the gateway
@@ -330,15 +339,6 @@ func (s *ApprovalService) resolve(ctx context.Context, user, sessionKey, approva
 	if decision != "approve" && decision != "reject" && decision != "allow-always" && decision != "allow-turn" {
 		return pendingApproval{}, false, fmt.Errorf("decision must be approve, reject, allow-always or allow-turn")
 	}
-	ctx, cancel := context.WithTimeout(ctx, approvalGatewayTimeout)
-	defer cancel()
-	// Reserve first: a second decision on one id -- a double click, two tabs --
-	// waits here for the first to finish instead of racing it into the gateway.
-	if err := s.reserve(ctx, approvalID); err != nil {
-		return pendingApproval{}, false, err
-	}
-	defer s.release(approvalID)
-
 	var lease TurnApprovals
 	if auto {
 		s.mu.Lock()
@@ -347,14 +347,27 @@ func (s *ApprovalService) resolve(ctx context.Context, user, sessionKey, approva
 		if lease == nil {
 			return pendingApproval{}, false, errNoLiveTurn
 		}
-		// Hold a turn reservation across the gateway read and write. releaseLive
-		// waits for it, so an automatic approval cannot land after the turn ends.
-		turnID, ok := lease.BeginAutoApproval(user, sessionKey)
+		// Reserve the turn across the gateway read and write. Its context is
+		// canceled by releaseLive before it waits, so a decision that has not
+		// reached the gateway is abandoned instead of dispatched after the turn.
+		turnID, turnCtx, ok := lease.BeginAutoApproval(user, sessionKey)
 		if !ok {
 			return pendingApproval{}, false, errNoLiveTurn
 		}
 		defer lease.EndAutoApproval(user, sessionKey, turnID)
+		ctx = turnCtx
 	}
+	ctx, cancel := context.WithTimeout(ctx, approvalGatewayTimeout)
+	defer cancel()
+	// Reserve first: a second decision on one id -- a double click, two tabs --
+	// waits here for the first to finish instead of racing it into the gateway.
+	if err := s.reserve(ctx, approvalID); err != nil {
+		if auto && errors.Is(err, context.Canceled) {
+			return pendingApproval{}, false, errTurnEnded
+		}
+		return pendingApproval{}, false, err
+	}
+	defer s.release(approvalID)
 
 	// Capture the turn before the gateway call. A turn that ends while the
 	// decision is in flight must not let its successor be armed.
@@ -372,6 +385,9 @@ func (s *ApprovalService) resolve(ctx context.Context, user, sessionKey, approva
 
 	list, err := s.Pending(ctx, user, sessionKey)
 	if err != nil {
+		if auto && errors.Is(err, context.Canceled) {
+			return pendingApproval{}, false, errTurnEnded
+		}
 		return pendingApproval{}, false, err
 	}
 	p, ok := findApproval(list, approvalID)
@@ -383,6 +399,12 @@ func (s *ApprovalService) resolve(ctx context.Context, user, sessionKey, approva
 	gatewayDecision := "reject"
 	if approved {
 		gatewayDecision = "approve"
+	}
+	// Last point before dispatch: a turn that ended after the pending read must
+	// not have its approval written. Cancellation after this check aborts the
+	// gateway call itself (the turn context bounds it).
+	if auto && ctx.Err() != nil {
+		return pendingApproval{}, false, errTurnEnded
 	}
 	if err := s.gateway.ResolveApproval(ctx, user, approvalID, gatewayDecision); err != nil {
 		return pendingApproval{}, false, fmt.Errorf("resolve approval %s: %w", approvalID, err)
@@ -530,6 +552,10 @@ var (
 	// errNoLiveTurn means the turn that would scope an automatic decision is
 	// already gone (or was replaced while the decision was being prepared).
 	errNoLiveTurn = errors.New("no live turn for this session")
+	// errTurnEnded means the turn ended after the automatic decision reserved it
+	// but before the gateway write. The approval is still pending, so the caller
+	// asks instead of resolving it.
+	errTurnEnded = errors.New("turn ended before the automatic approval was dispatched")
 	// errNoApprovalChannel reports that the user has no live gateway connection,
 	// so the approval set cannot be read and no decision can be written. Reads
 	// and decisions deliberately use the user's existing connection rather than

@@ -39,10 +39,15 @@ type liveTurn struct {
 	// object, and the next turn's object starts unmarked.
 	autoApprove bool
 
+	// ctx is canceled by releaseLive before it waits for automatic decisions.
+	// An automatic decision uses it for its gateway calls, so one that has not
+	// reached the gateway is abandoned rather than dispatched after the turn.
+	ctx    context.Context
+	cancel context.CancelFunc
+
 	// autoInFlight counts automatic decisions currently writing to the gateway.
-	// releaseLive sets closing and waits for these to reach zero before it
-	// removes the turn, so no automatic approval can be written after the turn
-	// has ended.
+	// releaseLive cancels ctx and waits for these to reach zero before it removes
+	// the turn, so no automatic approval can land after the turn has ended.
 	autoInFlight int
 	closing      bool
 	autoCond     *sync.Cond
@@ -151,17 +156,18 @@ func (m *gatewayConns) TurnArmed(user, sessionKey string) bool {
 }
 
 // BeginAutoApproval reserves an automatic approval against the current live
-// turn. releaseLive waits for every such reservation to end before it removes
-// the turn, so an automatic gateway write cannot land after the turn ended.
-func (m *gatewayConns) BeginAutoApproval(user, sessionKey string) (uint64, bool) {
+// turn and returns the turn's context. releaseLive cancels that context before
+// it waits for every reservation to end, so a caller that has not dispatched
+// its gateway write yet gives up instead of writing after the turn ended.
+func (m *gatewayConns) BeginAutoApproval(user, sessionKey string) (uint64, context.Context, bool) {
 	m.liveMu.Lock()
 	defer m.liveMu.Unlock()
 	t := m.live[sessionKey]
 	if t == nil || t.user != user || !t.autoApprove || t.closing {
-		return 0, false
+		return 0, nil, false
 	}
 	t.autoInFlight++
-	return t.id, true
+	return t.id, t.ctx, true
 }
 
 // EndAutoApproval ends one automatic-approval reservation. releaseLive may be
@@ -203,8 +209,9 @@ func (m *gatewayConns) LiveRunID(user, sessionKey string) (string, bool) {
 
 // registerLive registers the live turn for a session so connection events route
 // to it. The turn stays registered until releaseLive.
-func (m *gatewayConns) registerLive(user, sessionKey string, sink func(agentruntime.Event) error) *liveTurn {
+func (m *gatewayConns) registerLive(ctx context.Context, user, sessionKey string, sink func(agentruntime.Event) error) *liveTurn {
 	t := &liveTurn{user: user, sink: sink, proj: newLiveProjector(), done: make(chan struct{})}
+	t.ctx, t.cancel = context.WithCancel(ctx)
 	m.liveMu.Lock()
 	if m.live == nil {
 		m.live = map[string]*liveTurn{}
@@ -223,9 +230,10 @@ func (m *gatewayConns) releaseLive(user, sessionKey string, gw gatewayClient) {
 	m.liveMu.Lock()
 	if cur, ok := m.live[sessionKey]; ok && cur.user == user {
 		cur.closing = true
-		// Wait for automatic decisions already writing to the gateway. End is
-		// defined as the point releaseLive returns, so no automatic approval may
-		// still be in flight beyond it.
+		// Cancel first: an automatic decision still reading its target gives up
+		// instead of dispatching after the turn. Then wait for decisions already
+		// inside the gateway write, so none can land after releaseLive returns.
+		cur.cancel()
 		for cur.autoInFlight > 0 {
 			cur.autoCond.Wait()
 		}
@@ -290,7 +298,7 @@ func (m *gatewayConns) RunLiveTurn(ctx context.Context, user, sessionKey, messag
 			return agentruntime.TurnOutcome{}, err
 		}
 	}
-	t := m.registerLive(user, sessionKey, sink)
+	t := m.registerLive(ctx, user, sessionKey, sink)
 	defer m.releaseLive(user, sessionKey, gw)
 
 	// Pre-generate the idempotency key and install it as the expected run BEFORE
@@ -397,7 +405,7 @@ func (m *gatewayConns) AttachLiveTurn(ctx context.Context, user, sessionKey, run
 	if err != nil {
 		return agentruntime.TurnOutcome{}, fmt.Errorf("%w: connect: %w", errAttachSetup, err)
 	}
-	t := m.registerLive(user, sessionKey, sink)
+	t := m.registerLive(ctx, user, sessionKey, sink)
 	defer m.releaseLive(user, sessionKey, gw)
 	t.setRunID(runID)
 	if err := gw.SubscribeSessionMessages(ctx, sessionKey); err != nil {
