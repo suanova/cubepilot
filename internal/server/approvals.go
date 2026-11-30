@@ -83,10 +83,13 @@ type TurnApprovals interface {
 	ArmTurn(user, sessionKey string, turnID uint64) bool
 	// TurnArmed reports whether the user's current live turn carries the mark.
 	TurnArmed(user, sessionKey string) bool
-	// BeginAutoApproval reserves an automatic decision against the current turn
-	// and returns the turn's context (canceled at turn end); callers must pair it
-	// with EndAutoApproval.
-	BeginAutoApproval(user, sessionKey string) (uint64, context.Context, bool)
+	// ArmedTurnID captures the armed turn before an automatic decision is
+	// scheduled, so that decision cannot land on the successor turn.
+	ArmedTurnID(user, sessionKey string) (uint64, bool)
+	// BeginAutoApproval reserves an automatic decision against the named turn and
+	// returns its context (canceled at turn end); callers must pair it with
+	// EndAutoApproval. ok is false when that turn is no longer current.
+	BeginAutoApproval(user, sessionKey string, turnID uint64) (context.Context, bool)
 	EndAutoApproval(user, sessionKey string, turnID uint64)
 }
 
@@ -145,14 +148,17 @@ func (s *ApprovalService) SetTurnApprovals(t TurnApprovals) {
 	s.turnApprovals = t
 }
 
-// isTurnArmed reports whether the user's current live turn is approved for the
-// whole turn. Every check is a fresh read of the live turn, so a mark cannot
-// outlive the turn it was made in.
-func (s *ApprovalService) isTurnArmed(user, sessionKey string) bool {
+// armedTurnID reports whether the user's current live turn is approved for the
+// whole turn, and which turn that is. Every check is a fresh read, so a mark
+// cannot outlive the turn it was made in.
+func (s *ApprovalService) armedTurnID(user, sessionKey string) (uint64, bool) {
 	s.mu.Lock()
 	t := s.turnApprovals
 	s.mu.Unlock()
-	return t != nil && t.TurnArmed(user, sessionKey)
+	if t == nil {
+		return 0, false
+	}
+	return t.ArmedTurnID(user, sessionKey)
 }
 
 // list reads the pending approvals the user's gateway connection can see. There
@@ -190,11 +196,11 @@ func (s *ApprovalService) RelayRequested(user string, ev ws.ApprovalRequested) {
 		return
 	}
 	p := projectApproval(ev)
-	if s.isTurnArmed(user, p.SessionKey) {
+	if turnID, ok := s.armedTurnID(user, p.SessionKey); ok {
 		// Resolving must run on another goroutine: RelayRequested is called from
 		// the gateway WS read loop, and resolving is a Call that waits for a reply
 		// the same loop delivers. Doing it inline would deadlock the connection.
-		go s.autoResolveOrAsk(user, p)
+		go s.autoResolveOrAsk(user, p, turnID)
 		return
 	}
 	s.publishPending(p)
@@ -221,15 +227,15 @@ func (s *ApprovalService) publishPending(p pendingApproval) {
 }
 
 // autoResolveOrAsk resolves one approval under a turn-wide approval, or publishes
-// the card when it cannot. The arming is re-read here rather than trusted from
-// the caller: the turn can end between scheduling this goroutine and running it,
-// and the fallback direction is always "ask", never "run ungated".
-func (s *ApprovalService) autoResolveOrAsk(user string, p pendingApproval) {
-	if !s.isTurnArmed(user, p.SessionKey) {
+// the card when it cannot. The arm is re-read here and must still be the turn
+// that was armed when the event arrived: the turn can end while this goroutine is
+// scheduled, and the fallback direction is always "ask", never "run ungated".
+func (s *ApprovalService) autoResolveOrAsk(user string, p pendingApproval, turnID uint64) {
+	if current, ok := s.armedTurnID(user, p.SessionKey); !ok || current != turnID {
 		s.publishPending(p)
 		return
 	}
-	_, _, err := s.resolve(context.Background(), user, p.SessionKey, p.ApprovalID, "approve", true)
+	_, _, err := s.resolveTurn(context.Background(), user, p.SessionKey, p.ApprovalID, "approve", true, turnID)
 	switch {
 	case err == nil:
 		return
@@ -325,6 +331,13 @@ func (s *ApprovalService) Resolve(ctx context.Context, user, sessionKey, approva
 // marks a resolution the platform took on the human's behalf, which the audit
 // detail records so the ledger shows why no click exists for that command.
 func (s *ApprovalService) resolve(ctx context.Context, user, sessionKey, approvalID, decision string, auto bool) (pendingApproval, bool, error) {
+	return s.resolveTurn(ctx, user, sessionKey, approvalID, decision, auto, 0)
+}
+
+// resolveTurn is resolve with the turn identity an automatic decision was
+// scheduled under. BeginAutoApproval refuses a successor turn, so an approval
+// that outlived its arm is asked instead of resolved.
+func (s *ApprovalService) resolveTurn(ctx context.Context, user, sessionKey, approvalID, decision string, auto bool, autoTurnID uint64) (pendingApproval, bool, error) {
 	if decision != "approve" && decision != "reject" && decision != "allow-always" && decision != "allow-turn" {
 		return pendingApproval{}, false, fmt.Errorf("decision must be approve, reject, allow-always or allow-turn")
 	}
@@ -333,17 +346,17 @@ func (s *ApprovalService) resolve(ctx context.Context, user, sessionKey, approva
 		s.mu.Lock()
 		lease = s.turnApprovals
 		s.mu.Unlock()
-		if lease == nil {
+		if lease == nil || autoTurnID == 0 {
 			return pendingApproval{}, false, errNoLiveTurn
 		}
-		// Reserve the turn across the gateway read and write. Its context is
-		// canceled by releaseLive before it waits, so a decision that has not
+		// Reserve the named turn across the gateway read and write. Its context
+		// is canceled by releaseLive before it waits, so a decision that has not
 		// reached the gateway is abandoned instead of dispatched after the turn.
-		turnID, turnCtx, ok := lease.BeginAutoApproval(user, sessionKey)
+		turnCtx, ok := lease.BeginAutoApproval(user, sessionKey, autoTurnID)
 		if !ok {
 			return pendingApproval{}, false, errNoLiveTurn
 		}
-		defer lease.EndAutoApproval(user, sessionKey, turnID)
+		defer lease.EndAutoApproval(user, sessionKey, autoTurnID)
 		ctx = turnCtx
 	}
 	ctx, cancel := context.WithTimeout(ctx, approvalGatewayTimeout)

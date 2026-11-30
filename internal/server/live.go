@@ -145,29 +145,38 @@ func (m *gatewayConns) ArmTurn(user, sessionKey string, turnID uint64) bool {
 	return true
 }
 
-// TurnArmed reports whether the user's current live turn is approved for the
-// whole turn. A fresh read each time: a turn that has ended has no object in the
-// map, so its mark is gone with it.
-func (m *gatewayConns) TurnArmed(user, sessionKey string) bool {
-	m.liveMu.Lock()
-	defer m.liveMu.Unlock()
-	t := m.live[sessionKey]
-	return t != nil && t.user == user && t.autoApprove && !t.closing
-}
-
-// BeginAutoApproval reserves an automatic approval against the current live
-// turn and returns the turn's context. releaseLive cancels that context before
-// it waits for every reservation to end, so a caller that has not dispatched
-// its gateway write yet gives up instead of writing after the turn ended.
-func (m *gatewayConns) BeginAutoApproval(user, sessionKey string) (uint64, context.Context, bool) {
+// ArmedTurnID reports which live turn carries the mark. A fresh read each time:
+// a turn that has ended has no object in the map, so its mark is gone with it.
+func (m *gatewayConns) ArmedTurnID(user, sessionKey string) (uint64, bool) {
 	m.liveMu.Lock()
 	defer m.liveMu.Unlock()
 	t := m.live[sessionKey]
 	if t == nil || t.user != user || !t.autoApprove || t.closing {
-		return 0, nil, false
+		return 0, false
+	}
+	return t.id, true
+}
+
+// TurnArmed reports whether the user's current live turn is approved for the
+// whole turn.
+func (m *gatewayConns) TurnArmed(user, sessionKey string) bool {
+	_, ok := m.ArmedTurnID(user, sessionKey)
+	return ok
+}
+
+// BeginAutoApproval reserves an automatic approval against the named live turn
+// and returns its context. releaseLive cancels that context before it waits for
+// every reservation to end, so a caller that has not dispatched its gateway
+// write yet gives up instead of writing after the turn ended.
+func (m *gatewayConns) BeginAutoApproval(user, sessionKey string, turnID uint64) (context.Context, bool) {
+	m.liveMu.Lock()
+	defer m.liveMu.Unlock()
+	t := m.live[sessionKey]
+	if t == nil || t.user != user || !t.autoApprove || t.closing || t.id != turnID {
+		return nil, false
 	}
 	t.autoInFlight++
-	return t.id, t.ctx, true
+	return t.ctx, true
 }
 
 // EndAutoApproval ends one automatic-approval reservation. releaseLive may be

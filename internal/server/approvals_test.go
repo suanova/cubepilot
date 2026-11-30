@@ -840,23 +840,31 @@ func (s *turnApprovalsStub) ArmTurn(_, _ string, turnID uint64) bool {
 	return true
 }
 
-func (s *turnApprovalsStub) TurnArmed(string, string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.live && s.armed
-}
-
-func (s *turnApprovalsStub) BeginAutoApproval(string, string) (uint64, context.Context, bool) {
+func (s *turnApprovalsStub) ArmedTurnID(string, string) (uint64, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.live || !s.armed {
-		return 0, nil, false
+		return 0, false
+	}
+	return s.turnID, true
+}
+
+func (s *turnApprovalsStub) TurnArmed(user, session string) bool {
+	_, ok := s.ArmedTurnID(user, session)
+	return ok
+}
+
+func (s *turnApprovalsStub) BeginAutoApproval(_, _ string, turnID uint64) (context.Context, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.live || !s.armed || turnID != s.turnID {
+		return nil, false
 	}
 	if s.ctx == nil {
 		s.ctx, s.cancel = context.WithCancel(context.Background())
 	}
 	s.autoInFlight++
-	return s.turnID, s.ctx, true
+	return s.ctx, true
 }
 
 func (s *turnApprovalsStub) EndAutoApproval(_ string, _ string, turnID uint64) {
@@ -952,7 +960,7 @@ func TestAllowTurnApprovesTheRestOfTheTurn(t *testing.T) {
 	gw := &gatewayStub{}
 	gw.set("alice", approvalRecord("appr-1", "agent:main:conv-1", "kubectl delete pod a", 1000))
 	hub, svc := serviceWithGateway(t, gw, st)
-	turns := &turnApprovalsStub{live: true}
+	turns := &turnApprovalsStub{live: true, turnID: 1}
 	svc.SetTurnApprovals(turns)
 	rec := openSyncStream(t, hub, "agent:main:conv-1")
 
@@ -1041,7 +1049,7 @@ func TestAllowTurnEndsWithTheLiveTurn(t *testing.T) {
 	gw := &gatewayStub{}
 	gw.set("alice", approvalRecord("appr-1", "agent:main:conv-1", "cmd a", 1000))
 	hub, svc := serviceWithGateway(t, gw, nil)
-	turns := &turnApprovalsStub{live: true}
+	turns := &turnApprovalsStub{live: true, turnID: 1}
 	svc.SetTurnApprovals(turns)
 	rec := openSyncStream(t, hub, "agent:main:conv-1")
 
@@ -1074,7 +1082,7 @@ func TestAllowTurnDoesNotArmWhenTheDecisionFails(t *testing.T) {
 	gw := &gatewayStub{}
 	gw.set("alice", approvalRecord("appr-1", "agent:main:conv-1", "cmd a", 1000))
 	_, svc := serviceWithGateway(t, gw, nil)
-	turns := &turnApprovalsStub{live: true}
+	turns := &turnApprovalsStub{live: true, turnID: 1}
 	svc.SetTurnApprovals(turns)
 
 	gw.resolveErr = errors.New("gateway down")
@@ -1110,7 +1118,7 @@ func TestHandleAllowTurnReportsTurnCoverage(t *testing.T) {
 			gw := &gatewayStub{}
 			gw.set("alice", approvalRecord("appr-1", "agent:main:conv-1", "cmd", 1000))
 			srv, _ := newApprovalServer(t, gw)
-			srv.approvals.SetTurnApprovals(&turnApprovalsStub{live: tc.live})
+			srv.approvals.SetTurnApprovals(&turnApprovalsStub{live: tc.live, turnID: 1})
 
 			rec := doReq(t, srv.Handler(), http.MethodPost, "/api/v1/sessions/conv-1/approvals/decision", "alice",
 				map[string]any{"approvalId": "appr-1", "decision": "allow-turn"})
@@ -1143,7 +1151,7 @@ func TestAutoApproveFailureLeavesTheCardAnswerable(t *testing.T) {
 	gw := &gatewayStub{}
 	gw.set("alice", approvalRecord("appr-1", "agent:main:conv-1", "cmd a", 1000))
 	hub, svc := serviceWithGateway(t, gw, nil)
-	turns := &turnApprovalsStub{live: true}
+	turns := &turnApprovalsStub{live: true, turnID: 1}
 	svc.SetTurnApprovals(turns)
 	rec := openSyncStream(t, hub, "agent:main:conv-1")
 
@@ -1181,7 +1189,7 @@ func TestReleaseLiveWaitsForInFlightAutoApproval(t *testing.T) {
 	if !ok || !m.ArmTurn(user, session, turnID) {
 		t.Fatal("could not arm the live turn")
 	}
-	leaseID, leaseCtx, ok := m.BeginAutoApproval(user, session)
+	leaseCtx, ok := m.BeginAutoApproval(user, session, turnID)
 	if !ok {
 		t.Fatal("could not reserve the automatic approval")
 	}
@@ -1200,7 +1208,7 @@ func TestReleaseLiveWaitsForInFlightAutoApproval(t *testing.T) {
 		t.Fatal("releaseLive returned while an automatic approval was in flight")
 	case <-time.After(50 * time.Millisecond):
 	}
-	m.EndAutoApproval(user, session, leaseID)
+	m.EndAutoApproval(user, session, turnID)
 	select {
 	case <-released:
 	case <-time.After(time.Second):
@@ -1219,7 +1227,7 @@ func TestTurnEndAbandonsAnAutoApprovalBeforeDispatch(t *testing.T) {
 	gw := &gatewayStub{}
 	gw.set(user, approvalRecord("appr-1", session, "cmd a", 1000))
 	hub, svc := serviceWithGateway(t, gw, nil)
-	turns := &turnApprovalsStub{live: true}
+	turns := &turnApprovalsStub{live: true, turnID: 1}
 	svc.SetTurnApprovals(turns)
 	rec := openSyncStream(t, hub, session)
 
@@ -1261,7 +1269,7 @@ func TestTurnEndDuringAutoApproveKeepsTheCardWhenNothingWasSent(t *testing.T) {
 	gw := &gatewayStub{}
 	gw.set(user, approvalRecord("appr-1", session, "cmd a", 1000))
 	hub, svc := serviceWithGateway(t, gw, nil)
-	turns := &turnApprovalsStub{live: true}
+	turns := &turnApprovalsStub{live: true, turnID: 1}
 	svc.SetTurnApprovals(turns)
 	rec := openSyncStream(t, hub, session)
 
@@ -1305,7 +1313,7 @@ func TestAutoApproveDoesNotPublishAStaleCard(t *testing.T) {
 	gw := &gatewayStub{}
 	gw.set("alice", approvalRecord("appr-1", "agent:main:conv-1", "cmd a", 1000))
 	hub, svc := serviceWithGateway(t, gw, nil)
-	turns := &turnApprovalsStub{live: true}
+	turns := &turnApprovalsStub{live: true, turnID: 1}
 	svc.SetTurnApprovals(turns)
 	rec := openSyncStream(t, hub, "agent:main:conv-1")
 
@@ -1380,5 +1388,35 @@ func TestArmTurnRejectsAReplacedTurn(t *testing.T) {
 	newID, _ := m.TurnID(user, session)
 	if !m.ArmTurn(user, session, newID) {
 		t.Error("ArmTurn rejected the current turn id")
+	}
+	if _, ok := m.BeginAutoApproval(user, session, oldID); ok {
+		t.Error("BeginAutoApproval reserved the successor turn with the old turn id")
+	}
+	if _, ok := m.BeginAutoApproval(user, session, newID); !ok {
+		t.Error("BeginAutoApproval rejected the current turn id")
+	} else {
+		m.EndAutoApproval(user, session, newID)
+	}
+}
+
+// TestAutoApprovalDoesNotCrossIntoASuccessorTurn pins the event-time identity:
+// an approval scheduled under one armed turn must not be auto-approved by the
+// next turn's arm.
+func TestAutoApprovalDoesNotCrossIntoASuccessorTurn(t *testing.T) {
+	const user, session = "alice", "agent:main:conv-1"
+	gw := &gatewayStub{}
+	ev := approvalRecord("appr-1", session, "cmd a", 1000)
+	gw.set(user, ev)
+	hub, svc := serviceWithGateway(t, gw, nil)
+	svc.SetTurnApprovals(&turnApprovalsStub{live: true, armed: true, turnID: 2})
+	rec := openSyncStream(t, hub, session)
+
+	svc.autoResolveOrAsk(user, projectApproval(ev), 1)
+
+	if body := rec.Body(); !strings.Contains(body, "approval_pending") || !strings.Contains(body, `"callId":"appr-1"`) {
+		t.Errorf("the old turn's approval was not published as a card: %q", body)
+	}
+	if got := gw.decisions(); len(got) != 0 {
+		t.Errorf("the successor turn auto-approved the old approval: %v", got)
 	}
 }
