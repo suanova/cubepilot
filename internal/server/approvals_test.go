@@ -800,15 +800,23 @@ func TestRelayApprovalResolvedWithoutADecisionIsNeutral(t *testing.T) {
 // whether a turn is registered; armed is the mark, which endTurn drops exactly
 // as releaseLive drops the live turn object.
 type turnApprovalsStub struct {
-	mu    sync.Mutex
-	live  bool
-	armed bool
+	mu           sync.Mutex
+	live         bool
+	armed        bool
+	turnID       uint64
+	autoInFlight int
 }
 
-func (s *turnApprovalsStub) ArmTurn(string, string) bool {
+func (s *turnApprovalsStub) TurnID(string, string) (uint64, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.live {
+	return s.turnID, s.live
+}
+
+func (s *turnApprovalsStub) ArmTurn(_, _ string, turnID uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.live || turnID != s.turnID {
 		return false
 	}
 	s.armed = true
@@ -819,6 +827,25 @@ func (s *turnApprovalsStub) TurnArmed(string, string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.live && s.armed
+}
+
+func (s *turnApprovalsStub) BeginAutoApproval(string, string) (uint64, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.live || !s.armed {
+		return 0, false
+	}
+	s.autoInFlight++
+	return s.turnID, true
+}
+
+func (s *turnApprovalsStub) EndAutoApproval(_ string, _ string, turnID uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.turnID != turnID || s.autoInFlight == 0 {
+		return
+	}
+	s.autoInFlight--
 }
 
 // endTurn models releaseLive: the turn object is gone, and its mark with it.
@@ -1000,7 +1027,7 @@ func TestAllowTurnEndsWithTheLiveTurn(t *testing.T) {
 	if turns.isArmed() {
 		t.Fatal("the mark survived the turn")
 	}
-	if turns.ArmTurn("alice", "agent:main:conv-1") {
+	if turns.ArmTurn("alice", "agent:main:conv-1", 0) {
 		t.Error("ArmTurn reported success without a live turn")
 	}
 
@@ -1118,17 +1145,94 @@ func TestAutoApproveFailureLeavesTheCardAnswerable(t *testing.T) {
 	}
 }
 
+// TestReleaseLiveWaitsForInFlightAutoApproval pins the ordering that bounds an
+// automatic write to the turn: the turn cannot be released while an automatic
+// gateway decision is still in flight.
+func TestReleaseLiveWaitsForInFlightAutoApproval(t *testing.T) {
+	const user, session = "alice", "agent:main:conv-1"
+	m := &gatewayConns{live: map[string]*liveTurn{}}
+	m.registerLive(user, session, nil)
+	turnID, ok := m.TurnID(user, session)
+	if !ok || !m.ArmTurn(user, session, turnID) {
+		t.Fatal("could not arm the live turn")
+	}
+	leaseID, ok := m.BeginAutoApproval(user, session)
+	if !ok {
+		t.Fatal("could not reserve the automatic approval")
+	}
+	released := make(chan struct{})
+	go func() {
+		m.releaseLive(user, session, &fakeGatewayClient{})
+		close(released)
+	}()
+	select {
+	case <-released:
+		t.Fatal("releaseLive returned while an automatic approval was in flight")
+	case <-time.After(50 * time.Millisecond):
+	}
+	m.EndAutoApproval(user, session, leaseID)
+	select {
+	case <-released:
+	case <-time.After(time.Second):
+		t.Fatal("releaseLive did not return after the automatic approval ended")
+	}
+	if m.TurnArmed(user, session) {
+		t.Error("the turn survived releaseLive")
+	}
+}
+
+// TestAutoApproveDoesNotPublishAStaleCard pins the fallback's re-read: a
+// gateway error after it accepted the write must not publish a card for an
+// approval the gateway no longer lists.
+func TestAutoApproveDoesNotPublishAStaleCard(t *testing.T) {
+	gw := &gatewayStub{}
+	gw.set("alice", approvalRecord("appr-1", "agent:main:conv-1", "cmd a", 1000))
+	hub, svc := serviceWithGateway(t, gw, nil)
+	turns := &turnApprovalsStub{live: true}
+	svc.SetTurnApprovals(turns)
+	rec := openSyncStream(t, hub, "agent:main:conv-1")
+
+	if _, _, err := svc.resolve(context.Background(), "alice", "agent:main:conv-1", "appr-1", "allow-turn", false); err != nil {
+		t.Fatalf("arm the turn: %v", err)
+	}
+
+	next := approvalRecord("appr-2", "agent:main:conv-1", "cmd b", 2000)
+	gw.set("alice", next)
+	settled := make(chan struct{})
+	gw.onResolve = func(id string) {
+		if id == "appr-2" {
+			gw.set("alice") // the gateway accepted it and dropped it from the list
+			close(settled)
+		}
+	}
+	gw.resolveErr = errors.New("connection closed after the write")
+	svc.RelayRequested("alice", next)
+	select {
+	case <-settled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("automatic approval did not reach the gateway")
+	}
+	time.Sleep(50 * time.Millisecond)
+	if body := rec.Body(); strings.Contains(body, `"callId":"appr-2"`) {
+		t.Errorf("a settled approval was published as a card: %q", body)
+	}
+}
+
 // TestTurnApprovalDiesWithTheLiveTurn pins the wiring the service tests stub:
 // ArmTurn checks liveness and takes the mark under one lock, and the mark lives
 // on the turn object, so releaseLive drops it without a separate disarm step.
 func TestTurnApprovalDiesWithTheLiveTurn(t *testing.T) {
 	const user, session = "alice", "agent:main:conv-1"
 	m := &gatewayConns{live: map[string]*liveTurn{}}
-	if m.ArmTurn(user, session) {
-		t.Fatal("ArmTurn reported success with no live turn")
+	if _, ok := m.TurnID(user, session); ok {
+		t.Fatal("TurnID found a live turn when none was registered")
 	}
 	m.registerLive(user, session, nil)
-	if !m.ArmTurn(user, session) {
+	turnID, ok := m.TurnID(user, session)
+	if !ok {
+		t.Fatal("TurnID did not find the live turn")
+	}
+	if !m.ArmTurn(user, session, turnID) {
 		t.Fatal("ArmTurn could not arm a live turn")
 	}
 	if !m.TurnArmed(user, session) {
@@ -1140,5 +1244,24 @@ func TestTurnApprovalDiesWithTheLiveTurn(t *testing.T) {
 	m.releaseLive(user, session, &fakeGatewayClient{})
 	if m.TurnArmed(user, session) {
 		t.Error("the mark survived the turn")
+	}
+}
+
+// TestArmTurnRejectsAReplacedTurn pins the identity check: a decision captured
+// against one turn cannot arm the next turn that registers while the gateway
+// call is in flight.
+func TestArmTurnRejectsAReplacedTurn(t *testing.T) {
+	const user, session = "alice", "agent:main:conv-1"
+	m := &gatewayConns{live: map[string]*liveTurn{}}
+	m.registerLive(user, session, nil)
+	oldID, _ := m.TurnID(user, session)
+	m.releaseLive(user, session, &fakeGatewayClient{})
+	m.registerLive(user, session, nil)
+	if m.ArmTurn(user, session, oldID) {
+		t.Error("ArmTurn armed the successor turn with the old turn id")
+	}
+	newID, _ := m.TurnID(user, session)
+	if !m.ArmTurn(user, session, newID) {
+		t.Error("ArmTurn rejected the current turn id")
 	}
 }

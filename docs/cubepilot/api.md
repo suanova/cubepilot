@@ -499,10 +499,15 @@ body: {"approvalId": "<approval id>", "decision": "approve" | "reject" | "allow-
 
 `allow-turn` 只覆盖点击**之后**新出现的审批：点的时候已经压着的其他卡片仍需人工处理
 （一个会话的未决集合可能跨多个 run，且审批记录不带平台侧 run id，无法安全归属）。
+点击后到网关接受决定之间新产生的审批也不会被自动放行，仍会正常询问（fail-closed）。
 被自动放行的审批**不会**再发 `approval_pending` 卡片，只会发 `approval_resolved`；
 如果自动放行失败，平台会补发 `approval_pending`，让人仍能处理这条被卡住的命令。
 放行状态只存在于服务端进程内存中，不落库、不改 CRD；服务重启或没有活跃轮次时，
 退化为「本次放行」，由 `turnAllowed` 告知客户端。
+
+> 轮次按 session key 绑定。如果同一个 session key 同时被另一个写入口使用，它在
+> armed 期间发出的审批无法与当前 live turn 区分，也可能被自动放行；session key 的
+> 隔离边界由调用方保证。
 
 响应：`{"approved":bool,"decision":"...","approvalId":"...","allowlisted"?:bool,"turnAllowed"?:bool}` ——
 回带的 `approvalId` 就是被结算的那条，客户端据此核对「点的那张卡确实被结算了」。

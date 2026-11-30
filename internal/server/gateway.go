@@ -144,8 +144,9 @@ type gatewayConns struct {
 	connecting map[string]chan struct{}
 	revPol     map[string]string // user -> applied policy revision
 
-	liveMu sync.Mutex
-	live   map[string]*liveTurn // sessionKey -> active live-tool turn (issue #130)
+	liveMu     sync.Mutex
+	live       map[string]*liveTurn // sessionKey -> active live-tool turn (issue #130)
+	nextTurnID uint64               // guarded by liveMu; identifies a turn across gateway waits
 }
 
 type userGatewayConn struct {

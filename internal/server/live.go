@@ -26,6 +26,11 @@ type liveTurn struct {
 	runMu sync.Mutex
 	runID string // runId of the turn's run; set from the send ACK, filters events
 
+	// id identifies this turn object. allow-turn captures it before the gateway
+	// call and arms only the same object afterwards, so a turn that ends while
+	// the decision is in flight cannot arm its successor.
+	id uint64
+
 	// autoApprove marks the turn as approved for the whole turn ("allow-turn"):
 	// approvals raised later in this turn are resolved without asking. It is
 	// guarded by the owning gatewayConns.liveMu, NOT by runMu, because it is
@@ -33,6 +38,14 @@ type liveTurn struct {
 	// on the turn object so it dies with the turn: releaseLive deletes the
 	// object, and the next turn's object starts unmarked.
 	autoApprove bool
+
+	// autoInFlight counts automatic decisions currently writing to the gateway.
+	// releaseLive sets closing and waits for these to reach zero before it
+	// removes the turn, so no automatic approval can be written after the turn
+	// has ended.
+	autoInFlight int
+	closing      bool
+	autoCond     *sync.Cond
 
 	done chan struct{}
 	once sync.Once
@@ -99,17 +112,28 @@ func (t *liveTurn) outcome() (agentruntime.TurnOutcome, error) {
 // already resolved and returns immediately.
 const wsRunTail = 500 * time.Millisecond
 
-// ArmTurn marks the user's current live turn as approved for the whole turn. It
-// reports false when no live turn exists, which is what bounds the approval to
-// one turn: the mark is a field of that turn object and cannot outlive it.
-//
-// Checking liveness and taking the mark happen under one lock, so a turn ending
-// concurrently cannot leave a mark behind for the next turn to inherit.
-func (m *gatewayConns) ArmTurn(user, sessionKey string) bool {
+// TurnID captures the identity of the user's current live turn. allow-turn
+// reads it before the gateway decision and passes it back to ArmTurn, so a
+// turn that ends while the decision is in flight cannot arm its successor.
+func (m *gatewayConns) TurnID(user, sessionKey string) (uint64, bool) {
 	m.liveMu.Lock()
 	defer m.liveMu.Unlock()
 	t := m.live[sessionKey]
-	if t == nil || t.user != user {
+	if t == nil || t.user != user || t.closing {
+		return 0, false
+	}
+	return t.id, true
+}
+
+// ArmTurn marks the captured live turn as approved for the whole turn. It
+// reports false when that turn no longer exists, which is what bounds the
+// approval to one turn: the mark is a field of that turn object and cannot
+// outlive it.
+func (m *gatewayConns) ArmTurn(user, sessionKey string, turnID uint64) bool {
+	m.liveMu.Lock()
+	defer m.liveMu.Unlock()
+	t := m.live[sessionKey]
+	if t == nil || t.user != user || t.closing || t.id != turnID {
 		return false
 	}
 	t.autoApprove = true
@@ -123,7 +147,38 @@ func (m *gatewayConns) TurnArmed(user, sessionKey string) bool {
 	m.liveMu.Lock()
 	defer m.liveMu.Unlock()
 	t := m.live[sessionKey]
-	return t != nil && t.user == user && t.autoApprove
+	return t != nil && t.user == user && t.autoApprove && !t.closing
+}
+
+// BeginAutoApproval reserves an automatic approval against the current live
+// turn. releaseLive waits for every such reservation to end before it removes
+// the turn, so an automatic gateway write cannot land after the turn ended.
+func (m *gatewayConns) BeginAutoApproval(user, sessionKey string) (uint64, bool) {
+	m.liveMu.Lock()
+	defer m.liveMu.Unlock()
+	t := m.live[sessionKey]
+	if t == nil || t.user != user || !t.autoApprove || t.closing {
+		return 0, false
+	}
+	t.autoInFlight++
+	return t.id, true
+}
+
+// EndAutoApproval ends one automatic-approval reservation. releaseLive may be
+// waiting on autoCond; the last reservation wakes it.
+func (m *gatewayConns) EndAutoApproval(user, sessionKey string, turnID uint64) {
+	m.liveMu.Lock()
+	defer m.liveMu.Unlock()
+	t := m.live[sessionKey]
+	if t == nil || t.id != turnID {
+		return
+	}
+	if t.autoInFlight > 0 {
+		t.autoInFlight--
+	}
+	if t.closing && t.autoInFlight == 0 {
+		t.autoCond.Broadcast()
+	}
 }
 
 // LiveRunID returns the run id of the user's active live turn on this session.
@@ -154,6 +209,9 @@ func (m *gatewayConns) registerLive(user, sessionKey string, sink func(agentrunt
 	if m.live == nil {
 		m.live = map[string]*liveTurn{}
 	}
+	m.nextTurnID++
+	t.id = m.nextTurnID
+	t.autoCond = sync.NewCond(&m.liveMu)
 	m.live[sessionKey] = t
 	m.liveMu.Unlock()
 	return t
@@ -164,6 +222,13 @@ func (m *gatewayConns) registerLive(user, sessionKey string, sink func(agentrunt
 func (m *gatewayConns) releaseLive(user, sessionKey string, gw gatewayClient) {
 	m.liveMu.Lock()
 	if cur, ok := m.live[sessionKey]; ok && cur.user == user {
+		cur.closing = true
+		// Wait for automatic decisions already writing to the gateway. End is
+		// defined as the point releaseLive returns, so no automatic approval may
+		// still be in flight beyond it.
+		for cur.autoInFlight > 0 {
+			cur.autoCond.Wait()
+		}
 		delete(m.live, sessionKey)
 	}
 	m.liveMu.Unlock()

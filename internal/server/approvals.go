@@ -74,12 +74,19 @@ type ApprovalGateway interface {
 // disarm between the liveness check and the arm leaves a mark that the next
 // turn inherits.
 type TurnApprovals interface {
-	// ArmTurn marks the user's current live turn as approved for the whole turn.
-	// It reports false when no live turn exists, which is what bounds the
-	// approval to one turn.
-	ArmTurn(user, sessionKey string) bool
+	// TurnID captures the current live turn before a gateway decision. The id is
+	// passed back to ArmTurn, so a turn that ends during that decision cannot be
+	// replaced by its successor and armed by mistake.
+	TurnID(user, sessionKey string) (uint64, bool)
+	// ArmTurn marks the captured live turn as approved for the whole turn. It
+	// reports false when that turn no longer exists or is no longer current.
+	ArmTurn(user, sessionKey string, turnID uint64) bool
 	// TurnArmed reports whether the user's current live turn carries the mark.
 	TurnArmed(user, sessionKey string) bool
+	// BeginAutoApproval reserves an automatic decision against the current turn.
+	// The matching EndAutoApproval must be called on every path.
+	BeginAutoApproval(user, sessionKey string) (uint64, bool)
+	EndAutoApproval(user, sessionKey string, turnID uint64)
 }
 
 // pendingApproval is one write awaiting a human decision, projected from the
@@ -232,12 +239,30 @@ func (s *ApprovalService) autoResolveOrAsk(user string, p pendingApproval) {
 		// is on its way, and a card now would be unanswerable.
 		return
 	default:
-		// The command is still parked. Publishing the card leaves the human a way
-		// to answer it; the alternative (leaving it invisible) parks the turn for
-		// nobody.
+		// The gateway may have accepted the write and still returned an error
+		// (ctx/connection closed after the write). Publish only when the gateway
+		// still lists the approval: a card for an already-settled command is a
+		// control that cannot settle anything.
 		s.logf("approval %s: auto-approve for %s/%s: %v", p.ApprovalID, user, p.SessionKey, err)
-		s.publishPending(p)
+		if s.approvalStillPending(user, p) {
+			s.publishPending(p)
+		}
 	}
+}
+
+// approvalStillPending re-reads the gateway before a failed automatic decision
+// publishes a card. A read error leaves the gateway outcome unknown, so the card
+// is suppressed rather than offering a decision that may already be settled.
+func (s *ApprovalService) approvalStillPending(user string, p pendingApproval) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), approvalGatewayTimeout)
+	defer cancel()
+	list, err := s.Pending(ctx, user, p.SessionKey)
+	if err != nil {
+		s.logf("approval %s: re-read after auto-approve failed: %v; card suppressed", p.ApprovalID, err)
+		return false
+	}
+	_, ok := findApproval(list, p.ApprovalID)
+	return ok
 }
 
 // Pending returns the approvals the gateway holds for a session, oldest first.
@@ -314,6 +339,37 @@ func (s *ApprovalService) resolve(ctx context.Context, user, sessionKey, approva
 	}
 	defer s.release(approvalID)
 
+	var lease TurnApprovals
+	if auto {
+		s.mu.Lock()
+		lease = s.turnApprovals
+		s.mu.Unlock()
+		if lease == nil {
+			return pendingApproval{}, false, errNoLiveTurn
+		}
+		// Hold a turn reservation across the gateway read and write. releaseLive
+		// waits for it, so an automatic approval cannot land after the turn ends.
+		turnID, ok := lease.BeginAutoApproval(user, sessionKey)
+		if !ok {
+			return pendingApproval{}, false, errNoLiveTurn
+		}
+		defer lease.EndAutoApproval(user, sessionKey, turnID)
+	}
+
+	// Capture the turn before the gateway call. A turn that ends while the
+	// decision is in flight must not let its successor be armed.
+	var captured TurnApprovals
+	var capturedID uint64
+	var hasCapturedTurn bool
+	if decision == "allow-turn" {
+		s.mu.Lock()
+		captured = s.turnApprovals
+		s.mu.Unlock()
+		if captured != nil {
+			capturedID, hasCapturedTurn = captured.TurnID(user, sessionKey)
+		}
+	}
+
 	list, err := s.Pending(ctx, user, sessionKey)
 	if err != nil {
 		return pendingApproval{}, false, err
@@ -339,11 +395,8 @@ func (s *ApprovalService) resolve(ctx context.Context, user, sessionKey, approva
 	// mark is set and is asked normally. That direction (one extra card) is the
 	// safe one -- the other would run a command on a decision that never took.
 	armed := false
-	if decision == "allow-turn" {
-		s.mu.Lock()
-		t := s.turnApprovals
-		s.mu.Unlock()
-		armed = t != nil && t.ArmTurn(user, sessionKey)
+	if decision == "allow-turn" && captured != nil && hasCapturedTurn {
+		armed = captured.ArmTurn(user, sessionKey, capturedID)
 	}
 	detail := ""
 	if auto {
@@ -474,6 +527,9 @@ const approvalGatewayTimeout = 15 * time.Second
 
 var (
 	errNoPending = errors.New("no pending approval for this session")
+	// errNoLiveTurn means the turn that would scope an automatic decision is
+	// already gone (or was replaced while the decision was being prepared).
+	errNoLiveTurn = errors.New("no live turn for this session")
 	// errNoApprovalChannel reports that the user has no live gateway connection,
 	// so the approval set cannot be read and no decision can be written. Reads
 	// and decisions deliberately use the user's existing connection rather than
