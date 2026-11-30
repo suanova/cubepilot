@@ -242,16 +242,12 @@ func (s *ApprovalService) autoResolveOrAsk(user string, p pendingApproval) {
 		// answerable. Publish directly: a gateway re-read would hold the turn's
 		// release for another round trip, and none of our writes settled it.
 		s.publishPending(p)
-	case errors.Is(err, context.Canceled):
-		// Canceled after the decision reached the gateway call: the gateway may
-		// have accepted it before the connection was canceled, so a card could be
-		// stale. Reload recovery lists the approval again if it is still open.
-		s.logf("approval %s: turn ended during auto-approve: %v; card suppressed", p.ApprovalID, err)
 	default:
 		// The gateway may have accepted the write and still returned an error
 		// (ctx/connection closed after the write). Publish only when the gateway
 		// still lists the approval: a card for an already-settled command is a
-		// control that cannot settle anything.
+		// control that cannot settle anything. A canceled write that never
+		// reached the gateway still lists the approval, so it keeps its card.
 		s.logf("approval %s: auto-approve for %s/%s: %v", p.ApprovalID, user, p.SessionKey, err)
 		if s.approvalStillPending(user, p) {
 			s.publishPending(p)

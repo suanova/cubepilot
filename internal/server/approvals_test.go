@@ -1252,6 +1252,51 @@ func TestTurnEndAbandonsAnAutoApprovalBeforeDispatch(t *testing.T) {
 	}
 }
 
+// TestTurnEndDuringAutoApproveKeepsTheCardWhenNothingWasSent pins the other
+// side of cancellation: if the write never reached the gateway, the approval is
+// still pending and must stay answerable.
+func TestTurnEndDuringAutoApproveKeepsTheCardWhenNothingWasSent(t *testing.T) {
+	const user, session = "alice", "agent:main:conv-1"
+	gw := &gatewayStub{}
+	gw.set(user, approvalRecord("appr-1", session, "cmd a", 1000))
+	hub, svc := serviceWithGateway(t, gw, nil)
+	turns := &turnApprovalsStub{live: true}
+	svc.SetTurnApprovals(turns)
+	rec := openSyncStream(t, hub, session)
+
+	if _, _, err := svc.resolve(context.Background(), user, session, "appr-1", "allow-turn", false); err != nil {
+		t.Fatalf("arm the turn: %v", err)
+	}
+
+	next := approvalRecord("appr-2", session, "cmd b", 2000)
+	gw.set(user, next)
+	gw.blockResolve = make(chan struct{}) // ResolveApproval returns ctx.Err without recording
+	entered := make(chan struct{})
+	var once sync.Once
+	gw.onResolve = func(id string) {
+		if id == "appr-2" {
+			once.Do(func() { close(entered) })
+		}
+	}
+
+	svc.RelayRequested(user, next)
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("the automatic decision never reached the gateway call")
+	}
+
+	turns.endTurn()
+
+	waitFor(t, "the card for the unsent automatic approval", func() bool {
+		body := rec.Body()
+		return strings.Contains(body, "approval_pending") && strings.Contains(body, `"callId":"appr-2"`)
+	})
+	if got := gw.decisions(); len(got) != 1 || got[0] != user+"|appr-1|approve" {
+		t.Errorf("an automatic decision was recorded after the turn ended: %v", got)
+	}
+}
+
 // TestAutoApproveDoesNotPublishAStaleCard pins the fallback's re-read: a
 // gateway error after it accepted the write must not publish a card for an
 // approval the gateway no longer lists.
