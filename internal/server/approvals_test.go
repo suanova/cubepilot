@@ -45,6 +45,9 @@ type gatewayStub struct {
 	// blockResolve, when non-nil, parks ResolveApproval until the channel is
 	// closed (or receives), holding a decision in flight.
 	blockResolve chan struct{}
+	// onList and blockList do the same for the pending read, before dispatch.
+	onList    func()
+	blockList chan struct{}
 }
 
 func (g *gatewayStub) set(user string, list ...ws.ApprovalRequested) {
@@ -56,13 +59,25 @@ func (g *gatewayStub) set(user string, list ...ws.ApprovalRequested) {
 	g.byUser[user] = list
 }
 
-func (g *gatewayStub) ListApprovals(_ context.Context, user string) ([]ws.ApprovalRequested, error) {
+func (g *gatewayStub) ListApprovals(ctx context.Context, user string) ([]ws.ApprovalRequested, error) {
 	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.listErr != nil {
-		return nil, g.listErr
+	listErr, hook, block := g.listErr, g.onList, g.blockList
+	approvals := append([]ws.ApprovalRequested(nil), g.byUser[user]...)
+	g.mu.Unlock()
+	if hook != nil {
+		hook()
 	}
-	return g.byUser[user], nil
+	if block != nil {
+		select {
+		case <-block:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if listErr != nil {
+		return nil, listErr
+	}
+	return approvals, nil
 }
 
 func (g *gatewayStub) ResolveApproval(ctx context.Context, user, approvalID, decision string) error {
@@ -791,5 +806,637 @@ func TestRelayApprovalResolvedWithoutADecisionIsNeutral(t *testing.T) {
 	}
 	if strings.Contains(rec.Body.String(), `"approved"`) {
 		t.Errorf("an unanswered approval carries a decision: %q", rec.Body.String())
+	}
+}
+
+// --- turn-scoped approval ("allow-turn") -------------------------------------
+
+// turnApprovalsStub is the live-turn half of turn-scoped approval. live models
+// whether a turn is registered; armed is the mark, which endTurn drops exactly
+// as releaseLive drops the live turn object.
+type turnApprovalsStub struct {
+	mu           sync.Mutex
+	live         bool
+	armed        bool
+	turnID       uint64
+	autoInFlight int
+	ctx          context.Context
+	cancel       context.CancelFunc
+}
+
+func (s *turnApprovalsStub) TurnID(string, string) (uint64, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.turnID, s.live
+}
+
+func (s *turnApprovalsStub) ArmTurn(_, _ string, turnID uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.live || turnID != s.turnID {
+		return false
+	}
+	s.armed = true
+	return true
+}
+
+func (s *turnApprovalsStub) ArmedTurnID(string, string) (uint64, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.live || !s.armed {
+		return 0, false
+	}
+	return s.turnID, true
+}
+
+func (s *turnApprovalsStub) TurnArmed(user, session string) bool {
+	_, ok := s.ArmedTurnID(user, session)
+	return ok
+}
+
+func (s *turnApprovalsStub) BeginAutoApproval(_, _ string, turnID uint64) (context.Context, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.live || !s.armed || turnID != s.turnID {
+		return nil, false
+	}
+	if s.ctx == nil {
+		s.ctx, s.cancel = context.WithCancel(context.Background())
+	}
+	s.autoInFlight++
+	return s.ctx, true
+}
+
+func (s *turnApprovalsStub) EndAutoApproval(_ string, _ string, turnID uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.turnID != turnID || s.autoInFlight == 0 {
+		return
+	}
+	s.autoInFlight--
+}
+
+// endTurn models releaseLive: the turn object is gone, its mark is dropped, and
+// its context is canceled so an automatic decision that has not reached the
+// gateway gives up.
+func (s *turnApprovalsStub) endTurn() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.live, s.armed = false, false
+	if s.cancel != nil {
+		s.cancel()
+	}
+}
+
+func (s *turnApprovalsStub) isArmed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.armed
+}
+
+// syncRecorder serializes the SSE writer against the test's reads. Automatic
+// resolutions run on their own goroutine, and a bare httptest.ResponseRecorder
+// would race an assertion that reads it while that goroutine writes.
+type syncRecorder struct {
+	mu  sync.Mutex
+	rec *httptest.ResponseRecorder
+}
+
+func newSyncRecorder() *syncRecorder {
+	return &syncRecorder{rec: httptest.NewRecorder()}
+}
+
+func (r *syncRecorder) Header() http.Header {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.rec.Header()
+}
+
+func (r *syncRecorder) Write(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.rec.Write(p)
+}
+
+func (r *syncRecorder) WriteHeader(code int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.rec.WriteHeader(code)
+}
+
+func (r *syncRecorder) Flush() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.rec.Flush()
+}
+
+func (r *syncRecorder) Body() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.rec.Body.String()
+}
+
+// openSyncStream is openStream for tests whose assertions race an asynchronous
+// publisher.
+func openSyncStream(t *testing.T, hub *Hub, sessionKey string) *syncRecorder {
+	t.Helper()
+	rec := newSyncRecorder()
+	if _, err := hub.Open(sessionKey, rec, rec); err != nil {
+		t.Fatalf("open stream %s: %v", sessionKey, err)
+	}
+	return rec
+}
+
+// TestAllowTurnApprovesTheRestOfTheTurn pins the feature: the clicked approval
+// is approved once, and an approval raised later in the same live turn is
+// resolved without the human. The automatic decision is audited, and it is not
+// published as a card -- a card at that point would be one the human could try
+// to answer while the platform is already answering it.
+func TestAllowTurnApprovesTheRestOfTheTurn(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw := &gatewayStub{}
+	gw.set("alice", approvalRecord("appr-1", "agent:main:conv-1", "kubectl delete pod a", 1000))
+	hub, svc := serviceWithGateway(t, gw, st)
+	turns := &turnApprovalsStub{live: true, turnID: 1}
+	svc.SetTurnApprovals(turns)
+	rec := openSyncStream(t, hub, "agent:main:conv-1")
+
+	p, turnAllowed, err := svc.resolve(context.Background(), "alice", "agent:main:conv-1", "appr-1", "allow-turn", false)
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if !turnAllowed || !turns.isArmed() {
+		t.Error("the click did not arm the live turn")
+	}
+	if p.ApprovalID != "appr-1" {
+		t.Errorf("resolved = %+v, want appr-1", p)
+	}
+
+	next := approvalRecord("appr-2", "agent:main:conv-1", "kubectl delete pod b", 2000)
+	gw.set("alice", next)
+	svc.RelayRequested("alice", next)
+
+	// The automatic decision is audited after the resolution is published, so a
+	// row in the ledger means the goroutine has finished its stream write.
+	waitFor(t, "the automatic decision in the ledger", func() bool {
+		audit, _ := st.ListAudit("alice", 0)
+		return len(audit) == 2
+	})
+
+	body := rec.Body()
+	if strings.Contains(body, "approval_pending") {
+		t.Errorf("an automatically approved command was published as a card: %q", body)
+	}
+	// The resolved event still goes out, so a card restored by a reload read is
+	// closed rather than left offering a decision that is already settled.
+	for _, want := range []string{"event: approval_resolved", `"callId":"appr-2"`, `"approved":true`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("stream is missing %s; got %q", want, body)
+		}
+	}
+
+	audit, err := st.ListAudit("alice", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Newest first: appr-2 is the automatic one and must say so.
+	if audit[0].ApprovalID != "appr-2" || audit[0].Status != "approved" || audit[0].Detail != "auto-approved for this turn" {
+		t.Errorf("auto audit row = %+v, want appr-2 approved as an automatic decision", audit[0])
+	}
+}
+
+// TestAllowTurnWithoutALiveTurnApprovesOnce pins the fallback: with no live turn
+// to bind the approval to, the click still settles the card once, the next
+// approval is published as a normal card, and nothing is auto-resolved.
+func TestAllowTurnWithoutALiveTurnApprovesOnce(t *testing.T) {
+	gw := &gatewayStub{}
+	gw.set("alice", approvalRecord("appr-1", "agent:main:conv-1", "cmd a", 1000))
+	hub, svc := serviceWithGateway(t, gw, nil)
+	svc.SetTurnApprovals(&turnApprovalsStub{live: false})
+	rec := openSyncStream(t, hub, "agent:main:conv-1")
+
+	_, turnAllowed, err := svc.resolve(context.Background(), "alice", "agent:main:conv-1", "appr-1", "allow-turn", false)
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if turnAllowed {
+		t.Error("turnAllowed = true, want false without a live turn")
+	}
+	if got := gw.decisions(); len(got) != 1 || got[0] != "alice|appr-1|approve" {
+		t.Fatalf("gateway decisions = %v, want the clicked approval once", got)
+	}
+
+	next := approvalRecord("appr-2", "agent:main:conv-1", "cmd b", 2000)
+	gw.set("alice", next)
+	svc.RelayRequested("alice", next)
+	// Unarmed, RelayRequested publishes the card on this goroutine and starts no
+	// resolution at all, so these reads are not races.
+	if got := gw.decisions(); len(got) != 1 {
+		t.Errorf("an unarmed turn resolved a later approval: %v", got)
+	}
+	if body := rec.Body(); !strings.Contains(body, "approval_pending") || !strings.Contains(body, `"callId":"appr-2"`) {
+		t.Errorf("the fallback did not publish the card: %q", body)
+	}
+}
+
+// TestAllowTurnEndsWithTheLiveTurn pins the lifetime: the mark lives on the turn
+// object, so ending the turn drops it and the next turn asks. Arming again
+// without a live turn is refused.
+func TestAllowTurnEndsWithTheLiveTurn(t *testing.T) {
+	gw := &gatewayStub{}
+	gw.set("alice", approvalRecord("appr-1", "agent:main:conv-1", "cmd a", 1000))
+	hub, svc := serviceWithGateway(t, gw, nil)
+	turns := &turnApprovalsStub{live: true, turnID: 1}
+	svc.SetTurnApprovals(turns)
+	rec := openSyncStream(t, hub, "agent:main:conv-1")
+
+	if _, turnAllowed, err := svc.resolve(context.Background(), "alice", "agent:main:conv-1", "appr-1", "allow-turn", false); err != nil || !turnAllowed {
+		t.Fatalf("resolve = %v, turnAllowed %v", err, turnAllowed)
+	}
+	turns.endTurn() // what releaseLive does when the turn object goes away
+	if turns.isArmed() {
+		t.Fatal("the mark survived the turn")
+	}
+	if turns.ArmTurn("alice", "agent:main:conv-1", 0) {
+		t.Error("ArmTurn reported success without a live turn")
+	}
+
+	next := approvalRecord("appr-2", "agent:main:conv-1", "cmd b", 2000)
+	gw.set("alice", next)
+	svc.RelayRequested("alice", next)
+	if got := gw.decisions(); len(got) != 1 {
+		t.Errorf("the ended turn resolved a later approval: %v", got)
+	}
+	if body := rec.Body(); !strings.Contains(body, "approval_pending") || !strings.Contains(body, `"callId":"appr-2"`) {
+		t.Errorf("the ended turn did not publish the card: %q", body)
+	}
+}
+
+// TestAllowTurnDoesNotArmWhenTheDecisionFails pins the ordering: the mark is
+// taken only after the gateway accepted the click, so a failed click cannot let
+// later commands run on the strength of a decision that never took.
+func TestAllowTurnDoesNotArmWhenTheDecisionFails(t *testing.T) {
+	gw := &gatewayStub{}
+	gw.set("alice", approvalRecord("appr-1", "agent:main:conv-1", "cmd a", 1000))
+	_, svc := serviceWithGateway(t, gw, nil)
+	turns := &turnApprovalsStub{live: true, turnID: 1}
+	svc.SetTurnApprovals(turns)
+
+	gw.resolveErr = errors.New("gateway down")
+	if _, _, err := svc.resolve(context.Background(), "alice", "agent:main:conv-1", "appr-1", "allow-turn", false); err == nil {
+		t.Fatal("resolve succeeded with a failing gateway")
+	}
+	if turns.isArmed() {
+		t.Error("a failed click armed the turn")
+	}
+
+	gw.resolveErr = nil
+	next := approvalRecord("appr-2", "agent:main:conv-1", "cmd b", 2000)
+	gw.set("alice", next)
+	svc.RelayRequested("alice", next)
+	if got := gw.decisions(); len(got) != 0 {
+		t.Errorf("a failed click resolved a later approval: %v", got)
+	}
+}
+
+// TestHandleAllowTurnReportsTurnCoverage pins the response contract: a live turn
+// reports turnAllowed true, and the no-live-turn fallback reports false while
+// still settling the named approval.
+func TestHandleAllowTurnReportsTurnCoverage(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		live bool
+		want bool
+	}{
+		{"live turn", true, true},
+		{"no live turn", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gw := &gatewayStub{}
+			gw.set("alice", approvalRecord("appr-1", "agent:main:conv-1", "cmd", 1000))
+			srv, _ := newApprovalServer(t, gw)
+			srv.approvals.SetTurnApprovals(&turnApprovalsStub{live: tc.live, turnID: 1})
+
+			rec := doReq(t, srv.Handler(), http.MethodPost, "/api/v1/sessions/conv-1/approvals/decision", "alice",
+				map[string]any{"approvalId": "appr-1", "decision": "allow-turn"})
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, body %s", rec.Code, rec.Body.String())
+			}
+			var body struct {
+				Approved    bool   `json:"approved"`
+				Decision    string `json:"decision"`
+				TurnAllowed bool   `json:"turnAllowed"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatal(err)
+			}
+			if !body.Approved || body.Decision != "allow-turn" || body.TurnAllowed != tc.want {
+				t.Errorf("body = %+v, want an approved allow-turn with turnAllowed=%v", body, tc.want)
+			}
+			if got := gw.decisions(); len(got) != 1 || got[0] != "alice|appr-1|approve" {
+				t.Errorf("gateway decisions = %v, want the clicked approval once", got)
+			}
+		})
+	}
+}
+
+// TestAutoApproveFailureLeavesTheCardAnswerable pins the failure direction: when
+// the automatic gateway write fails, the command is still parked, so the card is
+// published for a human instead of staying invisible -- and no resolution is
+// published for a command that did not run.
+func TestAutoApproveFailureLeavesTheCardAnswerable(t *testing.T) {
+	gw := &gatewayStub{}
+	gw.set("alice", approvalRecord("appr-1", "agent:main:conv-1", "cmd a", 1000))
+	hub, svc := serviceWithGateway(t, gw, nil)
+	turns := &turnApprovalsStub{live: true, turnID: 1}
+	svc.SetTurnApprovals(turns)
+	rec := openSyncStream(t, hub, "agent:main:conv-1")
+
+	if _, _, err := svc.resolve(context.Background(), "alice", "agent:main:conv-1", "appr-1", "allow-turn", false); err != nil {
+		t.Fatalf("arm the turn: %v", err)
+	}
+
+	gw.resolveErr = errors.New("gateway down")
+	next := approvalRecord("appr-2", "agent:main:conv-1", "cmd b", 2000)
+	gw.set("alice", next)
+	svc.RelayRequested("alice", next)
+
+	waitFor(t, "the answerable card after a failed automatic approval", func() bool {
+		body := rec.Body()
+		return strings.Contains(body, "approval_pending") && strings.Contains(body, `"callId":"appr-2"`)
+	})
+	// One occurrence is the pending card; a second would be a resolution for a
+	// command the gateway refused to approve.
+	if n := strings.Count(rec.Body(), `"callId":"appr-2"`); n != 1 {
+		t.Errorf("appr-2 appears %d times, want only the pending card: %q", n, rec.Body())
+	}
+	if got := gw.decisions(); len(got) != 1 || got[0] != "alice|appr-1|approve" {
+		t.Errorf("gateway decisions = %v, want only the clicked approval", got)
+	}
+}
+
+// TestReleaseLiveWaitsForInFlightAutoApproval pins the ordering that bounds an
+// automatic write to the turn: the turn cannot be released while an automatic
+// gateway decision is still in flight.
+func TestReleaseLiveWaitsForInFlightAutoApproval(t *testing.T) {
+	const user, session = "alice", "agent:main:conv-1"
+	m := &gatewayConns{live: map[string]*liveTurn{}}
+	m.registerLive(context.Background(), user, session, nil)
+	turnID, ok := m.TurnID(user, session)
+	if !ok || !m.ArmTurn(user, session, turnID) {
+		t.Fatal("could not arm the live turn")
+	}
+	leaseCtx, ok := m.BeginAutoApproval(user, session, turnID)
+	if !ok {
+		t.Fatal("could not reserve the automatic approval")
+	}
+	released := make(chan struct{})
+	go func() {
+		m.releaseLive(user, session, &fakeGatewayClient{})
+		close(released)
+	}()
+	select {
+	case <-leaseCtx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("releaseLive did not cancel the in-flight automatic approval")
+	}
+	select {
+	case <-released:
+		t.Fatal("releaseLive returned while an automatic approval was in flight")
+	case <-time.After(50 * time.Millisecond):
+	}
+	m.EndAutoApproval(user, session, turnID)
+	select {
+	case <-released:
+	case <-time.After(time.Second):
+		t.Fatal("releaseLive did not return after the automatic approval ended")
+	}
+	if m.TurnArmed(user, session) {
+		t.Error("the turn survived releaseLive")
+	}
+}
+
+// TestTurnEndAbandonsAnAutoApprovalBeforeDispatch pins the boundary the lease
+// alone cannot: a decision parked on the pending read must not reach the gateway
+// once its turn ends, and the still-pending approval is published as a card.
+func TestTurnEndAbandonsAnAutoApprovalBeforeDispatch(t *testing.T) {
+	const user, session = "alice", "agent:main:conv-1"
+	gw := &gatewayStub{}
+	gw.set(user, approvalRecord("appr-1", session, "cmd a", 1000))
+	hub, svc := serviceWithGateway(t, gw, nil)
+	turns := &turnApprovalsStub{live: true, turnID: 1}
+	svc.SetTurnApprovals(turns)
+	rec := openSyncStream(t, hub, session)
+
+	if _, _, err := svc.resolve(context.Background(), user, session, "appr-1", "allow-turn", false); err != nil {
+		t.Fatalf("arm the turn: %v", err)
+	}
+
+	next := approvalRecord("appr-2", session, "cmd b", 2000)
+	gw.set(user, next)
+	gw.blockList = make(chan struct{}) // first read is canceled by the turn end
+	entered := make(chan struct{})
+	var once sync.Once
+	gw.onList = func() { once.Do(func() { close(entered) }) }
+
+	svc.RelayRequested(user, next)
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("the automatic decision never read the pending set")
+	}
+
+	turns.endTurn()
+	close(gw.blockList) // let the fallback re-read see the still-pending approval
+
+	waitFor(t, "the card for the abandoned automatic approval", func() bool {
+		body := rec.Body()
+		return strings.Contains(body, "approval_pending") && strings.Contains(body, `"callId":"appr-2"`)
+	})
+	if got := gw.decisions(); len(got) != 1 || got[0] != user+"|appr-1|approve" {
+		t.Errorf("automatic decision reached the gateway after the turn ended: %v", got)
+	}
+}
+
+// TestTurnEndDuringAutoApproveKeepsTheCardWhenNothingWasSent pins the other
+// side of cancellation: if the write never reached the gateway, the approval is
+// still pending and must stay answerable.
+func TestTurnEndDuringAutoApproveKeepsTheCardWhenNothingWasSent(t *testing.T) {
+	const user, session = "alice", "agent:main:conv-1"
+	gw := &gatewayStub{}
+	gw.set(user, approvalRecord("appr-1", session, "cmd a", 1000))
+	hub, svc := serviceWithGateway(t, gw, nil)
+	turns := &turnApprovalsStub{live: true, turnID: 1}
+	svc.SetTurnApprovals(turns)
+	rec := openSyncStream(t, hub, session)
+
+	if _, _, err := svc.resolve(context.Background(), user, session, "appr-1", "allow-turn", false); err != nil {
+		t.Fatalf("arm the turn: %v", err)
+	}
+
+	next := approvalRecord("appr-2", session, "cmd b", 2000)
+	gw.set(user, next)
+	gw.blockResolve = make(chan struct{}) // ResolveApproval returns ctx.Err without recording
+	entered := make(chan struct{})
+	var once sync.Once
+	gw.onResolve = func(id string) {
+		if id == "appr-2" {
+			once.Do(func() { close(entered) })
+		}
+	}
+
+	svc.RelayRequested(user, next)
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("the automatic decision never reached the gateway call")
+	}
+
+	turns.endTurn()
+
+	waitFor(t, "the card for the unsent automatic approval", func() bool {
+		body := rec.Body()
+		return strings.Contains(body, "approval_pending") && strings.Contains(body, `"callId":"appr-2"`)
+	})
+	if got := gw.decisions(); len(got) != 1 || got[0] != user+"|appr-1|approve" {
+		t.Errorf("an automatic decision was recorded after the turn ended: %v", got)
+	}
+}
+
+// TestAutoApproveDoesNotPublishAStaleCard pins the fallback's re-read: a
+// gateway error after it accepted the write must not publish a card for an
+// approval the gateway no longer lists.
+func TestAutoApproveDoesNotPublishAStaleCard(t *testing.T) {
+	gw := &gatewayStub{}
+	gw.set("alice", approvalRecord("appr-1", "agent:main:conv-1", "cmd a", 1000))
+	hub, svc := serviceWithGateway(t, gw, nil)
+	turns := &turnApprovalsStub{live: true, turnID: 1}
+	svc.SetTurnApprovals(turns)
+	rec := openSyncStream(t, hub, "agent:main:conv-1")
+
+	if _, _, err := svc.resolve(context.Background(), "alice", "agent:main:conv-1", "appr-1", "allow-turn", false); err != nil {
+		t.Fatalf("arm the turn: %v", err)
+	}
+
+	next := approvalRecord("appr-2", "agent:main:conv-1", "cmd b", 2000)
+	gw.set("alice", next)
+	settled := make(chan struct{})
+	gw.onResolve = func(id string) {
+		if id == "appr-2" {
+			gw.set("alice") // the gateway accepted it and dropped it from the list
+			close(settled)
+		}
+	}
+	gw.resolveErr = errors.New("connection closed after the write")
+	svc.RelayRequested("alice", next)
+	select {
+	case <-settled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("automatic approval did not reach the gateway")
+	}
+	time.Sleep(50 * time.Millisecond)
+	if body := rec.Body(); strings.Contains(body, `"callId":"appr-2"`) {
+		t.Errorf("a settled approval was published as a card: %q", body)
+	}
+}
+
+// TestTurnApprovalDiesWithTheLiveTurn pins the wiring the service tests stub:
+// ArmTurn checks liveness and takes the mark under one lock, and the mark lives
+// on the turn object, so releaseLive drops it without a separate disarm step.
+func TestTurnApprovalDiesWithTheLiveTurn(t *testing.T) {
+	const user, session = "alice", "agent:main:conv-1"
+	m := &gatewayConns{live: map[string]*liveTurn{}}
+	if _, ok := m.TurnID(user, session); ok {
+		t.Fatal("TurnID found a live turn when none was registered")
+	}
+	m.registerLive(context.Background(), user, session, nil)
+	turnID, ok := m.TurnID(user, session)
+	if !ok {
+		t.Fatal("TurnID did not find the live turn")
+	}
+	if !m.ArmTurn(user, session, turnID) {
+		t.Fatal("ArmTurn could not arm a live turn")
+	}
+	if !m.TurnArmed(user, session) {
+		t.Fatal("the live turn is not armed")
+	}
+	if m.TurnArmed("bob", session) || m.TurnArmed(user, "agent:main:conv-2") {
+		t.Error("the mark leaked to another user or session")
+	}
+	m.releaseLive(user, session, &fakeGatewayClient{})
+	if m.TurnArmed(user, session) {
+		t.Error("the mark survived the turn")
+	}
+}
+
+// TestArmTurnRejectsAReplacedTurn pins the identity check: a decision captured
+// against one turn cannot arm the next turn that registers while the gateway
+// call is in flight.
+func TestArmTurnRejectsAReplacedTurn(t *testing.T) {
+	const user, session = "alice", "agent:main:conv-1"
+	m := &gatewayConns{live: map[string]*liveTurn{}}
+	m.registerLive(context.Background(), user, session, nil)
+	oldID, _ := m.TurnID(user, session)
+	m.releaseLive(user, session, &fakeGatewayClient{})
+	m.registerLive(context.Background(), user, session, nil)
+	if m.ArmTurn(user, session, oldID) {
+		t.Error("ArmTurn armed the successor turn with the old turn id")
+	}
+	newID, _ := m.TurnID(user, session)
+	if !m.ArmTurn(user, session, newID) {
+		t.Error("ArmTurn rejected the current turn id")
+	}
+	if _, ok := m.BeginAutoApproval(user, session, oldID); ok {
+		t.Error("BeginAutoApproval reserved the successor turn with the old turn id")
+	}
+	if _, ok := m.BeginAutoApproval(user, session, newID); !ok {
+		t.Error("BeginAutoApproval rejected the current turn id")
+	} else {
+		m.EndAutoApproval(user, session, newID)
+	}
+}
+
+// TestAutoApprovalDoesNotCrossIntoASuccessorTurn pins the event-time identity:
+// an approval scheduled under one armed turn must not be auto-approved by the
+// next turn's arm.
+func TestAutoApprovalDoesNotCrossIntoASuccessorTurn(t *testing.T) {
+	const user, session = "alice", "agent:main:conv-1"
+	gw := &gatewayStub{}
+	ev := approvalRecord("appr-1", session, "cmd a", 1000)
+	gw.set(user, ev)
+	hub, svc := serviceWithGateway(t, gw, nil)
+	svc.SetTurnApprovals(&turnApprovalsStub{live: true, armed: true, turnID: 2})
+	rec := openSyncStream(t, hub, session)
+
+	svc.autoResolveOrAsk(user, projectApproval(ev), 1)
+
+	if body := rec.Body(); !strings.Contains(body, "approval_pending") || !strings.Contains(body, `"callId":"appr-1"`) {
+		t.Errorf("the old turn's approval was not published as a card: %q", body)
+	}
+	if got := gw.decisions(); len(got) != 0 {
+		t.Errorf("the successor turn auto-approved the old approval: %v", got)
+	}
+}
+
+// TestAutoApprovalDoesNotPublishASettledOldApproval pins the delayed fallback:
+// a manual decision that settled the approval while the goroutine waited must
+// not be undone by a stale card from the turn mismatch.
+func TestAutoApprovalDoesNotPublishASettledOldApproval(t *testing.T) {
+	const user, session = "alice", "agent:main:conv-1"
+	gw := &gatewayStub{}
+	ev := approvalRecord("appr-1", session, "cmd a", 1000)
+	gw.set(user, ev)
+	hub, svc := serviceWithGateway(t, gw, nil)
+	svc.SetTurnApprovals(&turnApprovalsStub{live: true, armed: true, turnID: 2})
+	rec := openSyncStream(t, hub, session)
+
+	gw.set(user) // a manual decision settled it while the goroutine was delayed
+	svc.autoResolveOrAsk(user, projectApproval(ev), 1)
+
+	if body := rec.Body(); strings.Contains(body, `"callId":"appr-1"`) {
+		t.Errorf("a settled approval was published as a card: %q", body)
 	}
 }

@@ -42,7 +42,7 @@ func TestHandleAbortWaitsForIdle(t *testing.T) {
 	}
 	// A live turn is what supplies the run id; without one the handler reads one
 	// from the gateway, and fails if it cannot.
-	live := m.registerLive("admin", abortTestKey, func(agentruntime.Event) error { return nil })
+	live := m.registerLive(context.Background(), "admin", abortTestKey, func(agentruntime.Event) error { return nil })
 	live.setRunID("run-9")
 	gw.busy = false
 

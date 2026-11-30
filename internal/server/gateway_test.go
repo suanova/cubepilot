@@ -1046,7 +1046,7 @@ func TestGateway_LiveRunID(t *testing.T) {
 		t.Fatalf("LiveRunID with no turn = (%q, %v), want empty", id, ok)
 	}
 
-	turn := m.registerLive("alice", "conv-1", nil)
+	turn := m.registerLive(context.Background(), "alice", "conv-1", nil)
 	if id, ok := m.LiveRunID("alice", "conv-1"); ok || id != "" {
 		t.Fatalf("LiveRunID in the registerLive..setRunID gap = (%q, %v), want empty", id, ok)
 	}
