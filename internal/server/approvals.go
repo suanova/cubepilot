@@ -243,11 +243,9 @@ func (s *ApprovalService) autoResolveOrAsk(user string, p pendingApproval) {
 		// release for another round trip, and none of our writes settled it.
 		s.publishPending(p)
 	default:
-		// The gateway may have accepted the write and still returned an error
-		// (ctx/connection closed after the write). Publish only when the gateway
-		// still lists the approval: a card for an already-settled command is a
-		// control that cannot settle anything. A canceled write that never
-		// reached the gateway still lists the approval, so it keeps its card.
+		// A failed or canceled write may still have settled the approval. Publish
+		// only while the gateway lists it; a write that never reached the gateway
+		// keeps its card.
 		s.logf("approval %s: auto-approve for %s/%s: %v", p.ApprovalID, user, p.SessionKey, err)
 		if s.approvalStillPending(user, p) {
 			s.publishPending(p)
