@@ -232,7 +232,11 @@ func (s *ApprovalService) publishPending(p pendingApproval) {
 // scheduled, and the fallback direction is always "ask", never "run ungated".
 func (s *ApprovalService) autoResolveOrAsk(user string, p pendingApproval, turnID uint64) {
 	if current, ok := s.armedTurnID(user, p.SessionKey); !ok || current != turnID {
-		s.publishPending(p)
+		// The approval may have been settled while this goroutine was delayed;
+		// publishing a card after approval_resolved would offer a dead control.
+		if s.approvalStillPending(user, p) {
+			s.publishPending(p)
+		}
 		return
 	}
 	_, _, err := s.resolveTurn(context.Background(), user, p.SessionKey, p.ApprovalID, "approve", true, turnID)

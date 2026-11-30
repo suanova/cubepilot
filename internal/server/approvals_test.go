@@ -1420,3 +1420,23 @@ func TestAutoApprovalDoesNotCrossIntoASuccessorTurn(t *testing.T) {
 		t.Errorf("the successor turn auto-approved the old approval: %v", got)
 	}
 }
+
+// TestAutoApprovalDoesNotPublishASettledOldApproval pins the delayed fallback:
+// a manual decision that settled the approval while the goroutine waited must
+// not be undone by a stale card from the turn mismatch.
+func TestAutoApprovalDoesNotPublishASettledOldApproval(t *testing.T) {
+	const user, session = "alice", "agent:main:conv-1"
+	gw := &gatewayStub{}
+	ev := approvalRecord("appr-1", session, "cmd a", 1000)
+	gw.set(user, ev)
+	hub, svc := serviceWithGateway(t, gw, nil)
+	svc.SetTurnApprovals(&turnApprovalsStub{live: true, armed: true, turnID: 2})
+	rec := openSyncStream(t, hub, session)
+
+	gw.set(user) // a manual decision settled it while the goroutine was delayed
+	svc.autoResolveOrAsk(user, projectApproval(ev), 1)
+
+	if body := rec.Body(); strings.Contains(body, `"callId":"appr-1"`) {
+		t.Errorf("a settled approval was published as a card: %q", body)
+	}
+}
