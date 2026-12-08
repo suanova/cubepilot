@@ -167,6 +167,8 @@ log "deploying components via Helm"
 # go to the registry for them. The agent Pods would, since an unset policy plus
 # a :latest tag resolves to Always. Both halves of every image are pinned
 # explicitly, so the chart's appVersion default never applies here.
+# The chart ships the portal off; this flow wants it, and e2e forwards
+# svc/cubepilot.
 helm upgrade --install cubepilot "$CHART_DIR" -n "$NAMESPACE" \
   --set imagePullPolicy=IfNotPresent \
   --set agents.image.repository="$IMAGE_REPO/cubepilot-openclaw" \
@@ -177,6 +179,7 @@ helm upgrade --install cubepilot "$CHART_DIR" -n "$NAMESPACE" \
   --set operator.image.tag="$IMAGE_TAG" \
   --set api.image.repository="$IMAGE_REPO/cubepilot-api" \
   --set api.image.tag="$IMAGE_TAG" \
+  --set web.enabled=true \
   --set web.image.repository="$IMAGE_REPO/cubepilot-web" \
   --set web.image.tag="$IMAGE_TAG"
 

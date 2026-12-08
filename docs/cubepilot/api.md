@@ -1,7 +1,8 @@
 # CubePilot API 文档（HTTP / SSE）
 
 > **读者**：任何要对接 `cubepilot-api` 的客户端——内置 Portal、CubeStack 统一 UI、
-> 或第三方集成。启动内置 Portal 之外的 UI 时用 `--set web.enabled=false` 关掉 Portal。
+> 或第三方集成。内置 Portal 默认不装（`web.enabled=false`），要它起来就
+> `--set web.enabled=true`。
 >
 > **来源**：本文以 `internal/server/` 的实现为准（路由表见 `internal/server/server.go`
 > 的 `Handler()`）。字段级参考不在此重复：CRD 字段见 `config/crd/bases/`，

@@ -121,11 +121,10 @@ api:
 
 # --- web (independent React SPA, stateless, nginx) ------------------------
 web:
-  # enabled installs the standalone web portal (React SPA). Set to false to
-  # skip it -- e.g. when CubeStack provides a unified UI that talks to the
-  # cubepilot API directly. The api + operator remain fully installable
-  # without the portal.
-  enabled: true
+  # enabled installs the standalone web portal (React SPA) and its `cubepilot`
+  # Service (8080). Off by default: a platform with its own UI (CubeStack) uses
+  # the API directly. Set true for a standalone install.
+  enabled: false
   name: cubepilot-web
   replicas: 2
   image:
