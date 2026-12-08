@@ -11,9 +11,9 @@ Access the portal:
   open http://127.0.0.1:8080
 {{- else }}
 
-The built-in portal is off (web.enabled=false): no {{ .Values.web.name }}
-Deployment and no `cubepilot` Service. Talk to the API at
-svc/{{ .Values.api.name }}:8080, or install the portal with
+The built-in portal is off (web.enabled=false), so there is no `cubepilot`
+Service. Talk to the API at svc/{{ .Values.api.name }}:8080, or enable the
+portal with
   --set web.enabled=true
 {{- end }}
 

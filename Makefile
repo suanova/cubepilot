@@ -140,8 +140,8 @@ lint:
 	$(HELM) template $(HELM_RELEASE) $(CHART_DIR) -n $(NAMESPACE) > /dev/null
 
 ## Install/upgrade the release (secrets must exist; see scripts/setup.sh).
-## The chart ships the bundled portal off; this target turns it on, since it is
-## the local-dev seed `make redeploy` builds on and the dev flow wants a UI.
+## Turns the bundled portal on (the chart ships it off): the dev flow wants a
+## UI.
 ## The chart's crds/ dir is applied first: Helm installs it on a first install
 ## only, and `helm upgrade` never applies it, so upgrading an existing release
 ## would otherwise run the new binaries against the old schema -- the API
