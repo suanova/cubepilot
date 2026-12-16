@@ -11,22 +11,27 @@ import sys
 from .agent import AgentError, run_agent
 from .github_api import GitHub, GitHubError
 from .gitutil import (
+    BOT_EMAIL,
+    BOT_NAME,
     add_assisted_by_to_range,
     branch_exists_remote,
     changed_files,
     cherry_pick_refs_in_commits,
+    commit_already_applied,
+    commit_message,
     delete_remote_branch,
     diff_has_conflict_markers,
     fetch_refs,
     git,
+    has_tracked_changes,
     identity_args,
     is_ancestor,
     pr_commits_for_cherrypick,
     push_branch,
+    redact_secrets,
     resolve_ref,
     rev_list,
     scan_secrets,
-    untracked_or_modified,
     validate_branch_name,
     worktree_add,
     worktree_remove,
@@ -114,7 +119,7 @@ def main() -> int:
 
     def comment(body: str) -> None:
         try:
-            comment_api.post_comment(number, _clip(body, 60000))
+            comment_api.post_comment(number, _clip(redact_secrets(body), 60000))
         except GitHubError as exc:
             print(f"could not post comment: {exc}", file=sys.stderr)
 
@@ -137,6 +142,7 @@ def main() -> int:
 
         source = _source_markdown(api, number, is_pr, issue, pr, commits_to_pick)
         wt = worktree_add(workspace, base_ref)
+        available_refs = "origin/*" + (f" and origin/pr/{number}/head" if is_pr else "")
         prompt = task_prompt(
             repo=repo,
             trigger=trigger,
@@ -144,6 +150,7 @@ def main() -> int:
             source_markdown=source,
             base_branch=base_branch,
             commits_to_cherry_pick=commits_to_pick,
+            available_refs=available_refs,
         )
         try:
             result = run_agent(
@@ -205,6 +212,7 @@ def main() -> int:
             missing = [
                 sha for sha in commits_to_pick
                 if not any(ref == sha or sha.startswith(ref) or ref.startswith(sha) for ref in refs)
+                and not commit_already_applied(wt, target_ref, sha)
             ]
             if missing:
                 raise TaskError("cherry-pick commits are missing from the generated branch: " + ", ".join(missing))
@@ -264,11 +272,13 @@ def main() -> int:
                 if ahead:
                     git(wt, "reset", "--soft", base_ref)
                     git(wt, "add", "-A")
-                body_text = pr_body.strip()
+                body_text = redact_secrets(pr_body).strip()
                 if "assisted-by: claude code" not in body_text.lower():
                     body_text = f"{body_text}\n\nAssisted-by: Claude Code".strip()
-                commit_message = f"{pr_title}\n\n{body_text}"
-                git(wt, *identity_args(), "commit", "--no-verify", "-m", commit_message)
+                if not any(line.startswith("Signed-off-by:") for line in body_text.splitlines()):
+                    body_text = f"{body_text}\n\nSigned-off-by: {BOT_NAME} <{BOT_EMAIL}>".strip()
+                commit_msg = f"{redact_secrets(pr_title)}\n\n{body_text}"
+                git(wt, *identity_args(), "commit", "--no-verify", "-m", commit_msg)
             else:
                 # Issue-triggered task: still based on the default/base branch.
                 base_for_diff = base_ref
@@ -285,11 +295,13 @@ def main() -> int:
                 if ahead:
                     git(wt, "reset", "--soft", base_ref)
                     git(wt, "add", "-A")
-                body_text = pr_body.strip()
+                body_text = redact_secrets(pr_body).strip()
                 if "assisted-by: claude code" not in body_text.lower():
                     body_text = f"{body_text}\n\nAssisted-by: Claude Code".strip()
-                commit_message = f"{pr_title}\n\n{body_text}"
-                git(wt, *identity_args(), "commit", "--no-verify", "-m", commit_message)
+                if not any(line.startswith("Signed-off-by:") for line in body_text.splitlines()):
+                    body_text = f"{body_text}\n\nSigned-off-by: {BOT_NAME} <{BOT_EMAIL}>".strip()
+                commit_msg = f"{redact_secrets(pr_title)}\n\n{body_text}"
+                git(wt, *identity_args(), "commit", "--no-verify", "-m", commit_msg)
 
         files = changed_files(wt, base_for_diff)
         if not files:
@@ -301,7 +313,7 @@ def main() -> int:
         if hits:
             raise TaskError("possible secret detected in generated changes; refusing to push")
         if verify_command:
-            ok, output = run_verify_command(wt, verify_command)
+            ok, output = run_verify_command(wt, verify_command, timeout=600)
             if not ok:
                 raise TaskError(f"verification command failed:\n{tail(output, 1500)}")
 
@@ -354,8 +366,8 @@ def main() -> int:
             created = api.create_pull(
                 head=branch,
                 base=pr_base,
-                title=pr_title,
-                body=_clip("\n".join(body_lines), 60000),
+                title=redact_secrets(pr_title),
+                body=_clip(redact_secrets("\n".join(body_lines)), 60000),
                 draft=True,
             )
         except Exception:

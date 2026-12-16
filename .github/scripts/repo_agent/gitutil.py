@@ -178,46 +178,41 @@ def in_progress_operation(wt: str) -> str | None:
     return None
 
 
+_LENIENT_MARKER = re.compile(r"^(<{7}|\|{7}|>{7})(\s|$)")
+_STRICT_MARKER = re.compile(r"^(<{7}|={7}|\|{7}|>{7})(\s|$)")
+
+
+def _files_have_marker(wt: str, files: list[str], marker: re.Pattern) -> bool:
+    for path in files:
+        full = os.path.join(wt, path)
+        if not os.path.isfile(full):
+            continue
+        try:
+            with open(full, encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    if marker.match(line):
+                        return True
+        except OSError:
+            continue
+    return False
+
+
 def has_text_conflict_markers(wt: str, files: list[str]) -> bool:
-    marker = re.compile(r"^(<{7}|\|{7}|>{7})(\s|$)")
-    for path in files:
-        full = os.path.join(wt, path)
-        if not os.path.isfile(full):
-            continue
-        try:
-            with open(full, encoding="utf-8", errors="ignore") as fh:
-                for line in fh:
-                    if marker.match(line):
-                        return True
-        except OSError:
-            continue
-    return False
+    return _files_have_marker(wt, files, _LENIENT_MARKER)
 
 
-def staged_file_has_conflict_markers(wt: str, files: list[str]) -> bool:
-    marker = re.compile(r"^(<{7}|\|{7}|>{7})(\s|$)")
-    for path in files:
-        full = os.path.join(wt, path)
-        if not os.path.isfile(full):
-            continue
-        try:
-            with open(full, encoding="utf-8", errors="ignore") as fh:
-                for line in fh:
-                    if marker.match(line):
-                        return True
-        except OSError:
-            continue
-    return False
+def staged_file_has_conflict_markers(wt: str, files: list[str], include_separator: bool = False) -> bool:
+    marker = _STRICT_MARKER if include_separator else _LENIENT_MARKER
+    return _files_have_marker(wt, files, marker)
 
 
 def diff_has_conflict_markers(wt: str, base_ref: str) -> list[str]:
-    marker = re.compile(r"^(<{7}|\|{7}|>{7})(\s|$)")
     proc = git(wt, "diff", "--unified=0", f"{base_ref}...HEAD")
     bad = []
     for line in proc.stdout.splitlines():
         if line.startswith("+") and not line.startswith("+++"):
             content = line[1:]
-            if marker.match(content):
+            if _LENIENT_MARKER.match(content):
                 bad.append(content)
     return bad
 
@@ -268,6 +263,24 @@ def add_assisted_by_to_range(wt: str, base_ref: str) -> None:
             os.unlink(script.name)
         except OSError:
             pass
+
+
+def redact_secrets(text: str) -> str:
+    redacted = text
+    for pattern in SECRET_PATTERNS:
+        redacted = pattern.sub("[REDACTED]", redacted)
+    return redacted
+
+
+def commit_already_applied(wt: str, base_ref: str, sha: str) -> bool:
+    proc = git(wt, "cherry", base_ref, sha, check=False)
+    if proc.returncode != 0:
+        return False
+    for line in proc.stdout.splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2 and parts[0] == "-" and sha.startswith(parts[1]):
+            return True
+    return False
 
 
 def delete_remote_branch(wt: str, repo: str, token: str, branch: str) -> None:
@@ -383,11 +396,10 @@ def cherry_pick(wt: str, shas: list[str]) -> tuple[bool, bool]:
             )
             if skip.returncode == 0:
                 skipped += 1
-            else:
-                git(wt, "cherry-pick", "--abort", check=False)
-                break
-        else:
-            skipped += 1
+                continue
+            git(wt, "cherry-pick", "--abort", check=False)
+            return False, False
+        return False, False
     return False, applied == 0 and skipped > 0
 
 

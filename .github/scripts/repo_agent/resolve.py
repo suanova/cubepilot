@@ -26,6 +26,7 @@ from .gitutil import (
     is_ancestor,
     pr_commits_for_cherrypick,
     push_branch,
+    redact_secrets,
     resolve_ref,
     rev_list,
     scan_secrets,
@@ -48,6 +49,8 @@ def failed_targets(raw: str) -> list[str]:
 
 
 def shas_from_action_comment(api: GitHub, pr_number: int, run_url_value: str) -> list[str]:
+    if not run_url_value:
+        return []
     comments = api.list_issue_comments(pr_number)
     candidates = [
         c for c in comments
@@ -62,11 +65,14 @@ def shas_from_action_comment(api: GitHub, pr_number: int, run_url_value: str) ->
     return []
 
 
-def _skip_or_abort(wt: str) -> None:
-    if in_progress_operation(wt):
-        skip = git(wt, *identity_args(), "cherry-pick", "--skip", check=False)
-        if skip.returncode != 0:
-            abort_cherry_pick(wt)
+def _skip_or_abort(wt: str) -> bool:
+    if not in_progress_operation(wt):
+        return False
+    skip = git(wt, *identity_args(), "cherry-pick", "--skip", check=False)
+    if skip.returncode == 0:
+        return True
+    abort_cherry_pick(wt)
+    return False
 
 
 def _attempt(
@@ -90,13 +96,14 @@ def _attempt(
     target_ref = f"refs/remotes/origin/{target}"
     if not resolve_ref(workspace, target_ref):
         return False, f"target branch '{target}' is not available locally", "", "", []
-    wt = worktree_add(workspace, target_ref)
+    wt = ""
     success = False
     resolved_files: set[str] = set()
     summaries: list[str] = []
     encountered_conflict = False
     skipped_shas: set[str] = set()
     try:
+        wt = worktree_add(workspace, target_ref)
         for sha in shas:
             proc = git(wt, *identity_args(), "cherry-pick", "-x", sha, check=False)
             if proc.returncode == 0:
@@ -104,7 +111,8 @@ def _attempt(
             conflicting = unmerged_files(wt)
             if not conflicting:
                 if in_progress_operation(wt):
-                    _skip_or_abort(wt)
+                    if not _skip_or_abort(wt):
+                        return False, f"could not skip/abort cherry-pick for {sha}", "", "", []
                     skipped_shas.add(sha)
                     continue
                 return False, f"git cherry-pick failed for {sha}: {tail(proc.stderr, 500)}", "", "", []
@@ -143,11 +151,11 @@ def _attempt(
             if result.get("status") != "success":
                 reason = result.get("summary") or result.get("clarification") or result.get("status")
                 return False, f"agent did not resolve the conflict: {reason}", "", "", []
-            summaries.append(result.get("summary", ""))
-            if staged_file_has_conflict_markers(wt, conflicting):
+            summaries.append(redact_secrets(result.get("summary", "")))
+            if staged_file_has_conflict_markers(wt, conflicting, include_separator=True):
                 return False, "conflict markers remain after agent resolution", "", "", []
             # Stage tracked resolutions plus new files the agent explicitly listed.
-            git(wt, "add", "-u")
+            declared: set[str] = set()
             for rel in result.get("resolved_files") or []:
                 rel = str(rel).strip()
                 if not rel:
@@ -155,8 +163,24 @@ def _attempt(
                 norm = os.path.normpath(rel)
                 if os.path.isabs(rel) or norm.startswith(".."):
                     continue
+                declared.add(norm)
+            staged_new = [
+                line.strip()
+                for line in git(wt, "diff", "--cached", "--name-only", "--diff-filter=A").stdout.splitlines()
+                if line.strip()
+            ]
+            undeclared_staged = [path for path in staged_new if path not in declared]
+            if undeclared_staged:
+                return (
+                    False,
+                    "agent staged new files not listed in resolved_files: " + ", ".join(undeclared_staged[:20]),
+                    "", "", [],
+                )
+            git(wt, "add", "-u")
+            for norm in sorted(declared):
                 if os.path.exists(os.path.join(wt, norm)):
                     git(wt, "add", "--", norm)
+                    resolved_files.add(norm)
             untracked = git(wt, "ls-files", "--others", "--exclude-standard").stdout.splitlines()
             if untracked:
                 return (
@@ -218,7 +242,7 @@ def _attempt(
     except Exception as exc:  # noqa: BLE001 - convert into a user-facing failure
         return False, f"unexpected error: {exc}", "", "", []
     finally:
-        if not success:
+        if not success and wt:
             worktree_remove(workspace, wt)
 
 
@@ -290,13 +314,26 @@ def main() -> int:
             shas = pr_commits_for_cherrypick(api, workspace, pr)
     except Exception as exc:  # noqa: BLE001
         print(f"could not prepare cherry-pick resolution: {exc}", file=sys.stderr)
+        message = f"Cherry-pick conflict resolution could not start: {redact_secrets(str(exc))}"
+        if run_url_value:
+            message += f"\nRun: {run_url_value}"
+        try:
+            api.post_comment(pr_number, redact_secrets(message))
+        except Exception:  # noqa: BLE001
+            pass
         return 1
 
     for target in targets:
         print(f"resolving cherry-pick to {target} (commits: {' '.join(shas)})")
-        ok, state, wt, summary, resolved_list = _try_attempt(
-            workspace, repo, target, shas, pr_number, pr_title, claude_bin, llm, verify_command
-        )
+        try:
+            ok, state, wt, summary, resolved_list = _try_attempt(
+                workspace, repo, target, shas, pr_number, pr_title, claude_bin, llm, verify_command
+            )
+        except Exception as exc:  # noqa: BLE001
+            ok, state, wt, summary, resolved_list = False, f"unexpected error: {exc}", "", "", []
+        state = redact_secrets(state)
+        summary = redact_secrets(summary)
+        pr_title = redact_secrets(pr_title)
         if not ok:
             files: list[str] = []
             try:
@@ -365,9 +402,10 @@ def main() -> int:
                 "",
                 f"- Source PR: {pr_link(repo, pr_number)}",
                 f"- Commits: `{' '.join(shas)}`",
-                f"- Model: `{llm.get('model', '')}`",
                 f"- Summary: {summary}",
             ]
+            if state == "resolved":
+                body_lines.append(f"- Model: `{llm.get('model', '')}`")
             if resolved_list:
                 body_lines.append("- Auto-resolved files:")
                 body_lines.extend(f"  - `{p}`" for p in resolved_list)
@@ -375,8 +413,9 @@ def main() -> int:
                 body_lines.append(f"- Verification: `{verify_command}` passed")
             if run_url_value:
                 body_lines.append(f"- Run: {run_url_value}")
-            body_lines.append("")
-            body_lines.append("Assisted-by: Claude Code")
+            if state == "resolved":
+                body_lines.append("")
+                body_lines.append("Assisted-by: Claude Code")
             try:
                 created = api.create_pull(
                     head=branch,

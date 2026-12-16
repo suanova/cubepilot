@@ -120,6 +120,13 @@ class CherryPickTests(GitTestBase):
             gitutil.worktree_remove(self.repo, wt)
 
 
+class RedactionTests(unittest.TestCase):
+    def test_redact_secrets(self):
+        redacted = gitutil.redact_secrets("leak ghp_1234567890abcdefghijklmnopqrstuvwxyz end")
+        self.assertNotIn("ghp_1234567890", redacted)
+        self.assertIn("[REDACTED]", redacted)
+
+
 class TrailerRangeTests(GitTestBase):
     def test_add_assisted_by_to_range(self):
         self.write("file.txt", "first\n")

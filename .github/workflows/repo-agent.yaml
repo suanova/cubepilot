@@ -149,7 +149,7 @@ jobs:
       issues: write         # GITHUB_TOKEN posts comments (the App has no issues permission)
       pull-requests: write  # PR conversation comments
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 50
     steps:
       - name: Mint SUANOVA_BOT token
         id: app-token
