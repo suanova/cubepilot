@@ -38,37 +38,37 @@ class ParseCommentTests(unittest.TestCase):
         with self.assertRaises(CommandError):
             parse_comment("/cherrypick -evil")
 
-    def test_task_quoted(self):
-        cmd = parse_comment('/task "finish the follow up we describe in the pr description"')
+    def test_mention_quoted(self):
+        cmd = parse_comment('@suanova-bot "finish the follow up we describe in the pr description"')
         self.assertEqual(cmd.kind, "task")
-        self.assertEqual(cmd.trigger, "task")
+        self.assertEqual(cmd.trigger, "mention")
         self.assertEqual(cmd.instruction, "finish the follow up we describe in the pr description")
 
-    def test_task_quoted_multiline(self):
-        cmd = parse_comment('/task "line one\nline two"')
+    def test_mention_quoted_multiline(self):
+        cmd = parse_comment('@suanova-bot "line one\nline two"')
         self.assertEqual(cmd.instruction, "line one\nline two")
 
-    def test_task_single_quoted(self):
-        cmd = parse_comment("/task 'do the thing'")
+    def test_mention_single_quoted(self):
+        cmd = parse_comment("@suanova-bot 'do the thing'")
         self.assertEqual(cmd.instruction, "do the thing")
 
-    def test_task_unquoted_multiline(self):
-        cmd = parse_comment("/task do the thing\nmore detail")
+    def test_mention_unquoted_multiline(self):
+        cmd = parse_comment("@suanova-bot do the thing\nmore detail")
         self.assertEqual(cmd.instruction, "do the thing\nmore detail")
 
-    def test_task_unterminated_quote(self):
+    def test_mention_unterminated_quote(self):
         with self.assertRaises(CommandError):
-            parse_comment('/task "unterminated')
+            parse_comment('@suanova-bot "unterminated')
 
-    def test_task_trailing_after_quote(self):
+    def test_mention_trailing_after_quote(self):
         with self.assertRaises(CommandError):
-            parse_comment('/task "hi" extra')
+            parse_comment('@suanova-bot "hi" extra')
 
-    def test_task_empty(self):
+    def test_mention_empty(self):
         with self.assertRaises(CommandError):
-            parse_comment("/task")
+            parse_comment("@suanova-bot")
         with self.assertRaises(CommandError):
-            parse_comment('/task ""')
+            parse_comment('@suanova-bot ""')
 
     def test_mention(self):
         cmd = parse_comment("@suanova-bot why is CI failing?")
@@ -80,17 +80,12 @@ class ParseCommentTests(unittest.TestCase):
         cmd = parse_comment("@suanova-bot: fix the test")
         self.assertEqual(cmd.instruction, "fix the test")
 
-    def test_mention_quoted(self):
-        cmd = parse_comment('@suanova-bot "do the thing"')
-        self.assertEqual(cmd.instruction, "do the thing")
-
     def test_agent_alias_mention(self):
         cmd = parse_comment("@suanova-agent explain this PR")
         self.assertEqual(cmd.trigger, "mention")
 
-    def test_mention_empty(self):
-        with self.assertRaises(CommandError):
-            parse_comment("@suanova-bot")
+    def test_task_command_is_not_a_trigger(self):
+        self.assertIsNone(parse_comment('/task "do the thing"'))
 
     def test_non_command(self):
         self.assertIsNone(parse_comment("hello world"))

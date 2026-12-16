@@ -1,4 +1,4 @@
-"""Execute a /task or @suanova-bot instruction and open a draft PR when needed."""
+"""Execute an @suanova-bot instruction and open a draft PR when needed."""
 
 from __future__ import annotations
 
@@ -89,7 +89,7 @@ def main() -> int:
     repo = os.environ.get("GITHUB_REPOSITORY", "")
     workspace = os.environ.get("GITHUB_WORKSPACE", os.getcwd())
     number = int(os.environ.get("ISSUE_NUMBER", "0"))
-    trigger = os.environ.get("TRIGGER", "task")
+    trigger = os.environ.get("TRIGGER", "mention")
     base_branch = os.environ.get("BASE_BRANCH", "main")
     instruction_b64 = os.environ.get("INSTRUCTION_B64", "")
     llm = {

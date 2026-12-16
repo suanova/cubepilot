@@ -1,14 +1,13 @@
 # Comment-driven repo automation:
 #
 #   /cherrypick release-2.0            (or /cherry-pick, quotes allowed)
-#   /task "<instruction>"              explicit agent task
 #   @suanova-bot <instruction>         ask a question or dispatch a task
 #
 # The comment must be a PR or issue conversation comment by someone with write
 # access. Cherry-picks keep -x and open draft PRs for human review; nothing is
 # merged automatically. Conflicts are auto-resolved by a headless agent when
-# LLM config is present, otherwise reported on the source PR. /task and the
-# @suanova-bot mention run the general agent: it may reply in-thread for
+# LLM config is present, otherwise reported on the source PR. The
+# @suanova-bot mention runs the general agent: it may reply in-thread for
 # questions or open a draft PR for code work.
 
 name: cherrypick
@@ -40,7 +39,6 @@ jobs:
       !endsWith(github.event.comment.user.login, '[bot]') &&
       (startsWith(github.event.comment.body, '/cherrypick') ||
        startsWith(github.event.comment.body, '/cherry-pick') ||
-       startsWith(github.event.comment.body, '/task') ||
        startsWith(github.event.comment.body, '@suanova-bot') ||
        startsWith(github.event.comment.body, '@suanova-agent'))
     runs-on: ubuntu-latest

@@ -122,7 +122,7 @@ def main() -> int:
         )
         return 0
 
-    # /task or @suanova-bot mention
+    # @suanova-bot mention
     llm_base_url = os.environ.get("LLM_BASE_URL", "")
     llm_model = os.environ.get("LLM_MODEL", "")
     llm_api_key = os.environ.get("LLM_API_KEY", "")

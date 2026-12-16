@@ -133,8 +133,8 @@ workflow):
 ```
 /cherrypick release-2.0
 /cherry-pick "release-2.0" "release-2.1"
-/task "finish the follow up described in the PR description"
 @suanova-bot why is CI failing?
+@suanova-bot finish the follow up described in the PR description
 ```
 
 - `/cherrypick` and its `/cherry-pick` alias cherry-pick a merged `main` PR
@@ -147,11 +147,11 @@ workflow):
   pushed to the bot branch and opened as a draft PR with a warning comment;
   when LLM configuration is missing or resolution fails, conflicting files are
   reported on the source PR and nothing is pushed.
-- `/task "<instruction>"` and `@suanova-bot <instruction>` run the general
-  agent. It can reply in-thread for questions, ask for clarification, or make
-  code changes on a fresh branch and open a draft PR. It never pushes to
-  `main`, release branches, or the source PR branch, and never merges.
-  `@suanova-agent` is accepted as an alias mention.
+- `@suanova-bot <instruction>` runs the general agent. It can reply in-thread
+  for questions, ask for clarification, or make code changes on a fresh branch
+  and open a draft PR. It never pushes to `main`, release branches, or the
+  source PR branch, and never merges. `@suanova-agent` is accepted as an alias
+  mention.
 - Agent-driven changes are reviewed like normal PRs. The agent has no GitHub
   token; the workflow performs all pushes and PR/comment writes after
   validating the result, and refuses to push possible secrets or remaining
@@ -162,8 +162,8 @@ Configuration for the agent (repo variables and secrets; no default model):
 optional `AGENT_VERIFY_COMMAND`, and secret `AGENT_LLM_API_KEY`. In this repo
 the workflow falls back to `CUBEPILOT_LLM_ENDPOINT`, `CUBEPILOT_LLM_MODEL`, and
 `CUBEPILOT_LLM_APIKEY` when the `AGENT_LLM_*` values are not set. Without LLM
-configuration, conflict-free cherry-picks still work, `/task` is rejected with
-an explanatory reply, and cherry-pick conflicts fall back to reporting the
+configuration, conflict-free cherry-picks still work, mentions are rejected
+with an explanatory reply, and cherry-pick conflicts fall back to reporting the
 conflicting files. A cherry-pick that adds a new file under
 `.github/workflows/` works with the bot's current App permissions; modifying an
 existing workflow file may still be rejected unless the App holds the

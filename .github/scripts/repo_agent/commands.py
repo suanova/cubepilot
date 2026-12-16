@@ -6,7 +6,6 @@ from dataclasses import dataclass, field
 import shlex
 
 CHERRYPICK_COMMANDS = ("/cherrypick", "/cherry-pick")
-TASK_COMMAND = "/task"
 # @suanova-bot is the canonical handle; @suanova-agent is accepted as an alias.
 MENTIONS = ("@suanova-bot", "@suanova-agent")
 
@@ -20,7 +19,7 @@ class CommandError(ValueError):
 @dataclass
 class Command:
     kind: str  # "cherrypick" or "task"
-    trigger: str  # "cherrypick", "task", or "mention"
+    trigger: str  # "cherrypick" or "mention"
     targets: list[str] = field(default_factory=list)
     instruction: str = ""
 
@@ -99,10 +98,6 @@ def parse_comment(body: str) -> Command | None:
             raise CommandError("expected '/cherrypick <target-branch>...' or '/cherry-pick <target-branch>...' on the first line")
         return Command(kind="cherrypick", trigger="cherrypick", targets=targets)
 
-    if token == TASK_COMMAND:
-        instruction = _parse_instruction(text[len(token) :], TASK_COMMAND)
-        return Command(kind="task", trigger="task", instruction=instruction)
-
     for mention in MENTIONS:
         if text.startswith(mention) and (
             len(text) == len(mention) or text[len(mention)].isspace() or text[len(mention)] in (":", ",")
@@ -118,8 +113,6 @@ def parse_comment(body: str) -> Command | None:
     if first_line.startswith(CHERRYPICK_COMMANDS) or first_line.startswith(MENTIONS):
         raise CommandError(
             "expected '/cherrypick <target-branch>...', '/cherry-pick <target-branch>...', "
-            "'/task \"<instruction>\"' or '@suanova-bot <instruction>'"
+            "or '@suanova-bot <instruction>'"
         )
-    if first_line.startswith(TASK_COMMAND):
-        raise CommandError(f"expected '{TASK_COMMAND} \"<instruction>\"'")
     return None

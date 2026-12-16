@@ -134,12 +134,14 @@ class PrepareTests(unittest.TestCase):
         self.assertEqual(out["base_branch"], "release-1.0")
         self.assertEqual(base64.b64decode(out["instruction_b64"]).decode(), "explain this PR")
 
-    def test_issue_task_uses_default_branch(self):
-        self.write_event('/task "do the thing"', is_pr=False)
+    def test_issue_mention_uses_default_branch(self):
+        self.write_event("@suanova-bot do the thing", is_pr=False)
         os.environ.update({"LLM_BASE_URL": "https://llm", "LLM_MODEL": "m", "LLM_API_KEY": "k"})
         gh = FakeGitHub(repo={"default_branch": "trunk"})
         self.assertEqual(self.run_prepare(gh), 0)
-        self.assertEqual(self.outputs()["base_branch"], "trunk")
+        out = self.outputs()
+        self.assertEqual(out["base_branch"], "trunk")
+        self.assertEqual(out["trigger"], "mention")
 
 
 if __name__ == "__main__":
