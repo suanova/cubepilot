@@ -348,7 +348,7 @@ def main() -> int:
         ])
         if trigger != "mention":
             body_lines.append(f"- Instruction: {instruction.splitlines()[0][:500]}")
-        if resolved_files:
+        if resolved_files and action == "cherrypick":
             body_lines.append("- Auto-resolved files:")
             body_lines.extend(f"  - `{p}`" for p in resolved_files)
         if verify_command:
@@ -381,13 +381,7 @@ def main() -> int:
         return 0
     except (TaskError, GitHubError, Exception) as exc:  # noqa: BLE001
         print(f"task failed: {exc}", file=sys.stderr)
-        try:
-            comment_api.post_comment(
-                number,
-                f"Task failed: {exc}" + (f"\nRun: {run_url_value}" if run_url_value else ""),
-            )
-        except Exception:  # noqa: BLE001
-            pass
+        comment(f"Task failed: {exc}" + (f"\nRun: {run_url_value}" if run_url_value else ""))
         return 1
     finally:
         _finish_cleanup(workspace, wt)

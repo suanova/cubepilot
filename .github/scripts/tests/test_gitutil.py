@@ -144,6 +144,19 @@ class TrailerRangeTests(GitTestBase):
         self.assertNotEqual(gitutil.git(self.repo, "rev-parse", "HEAD").stdout.strip(), second)
 
 
+class AlreadyAppliedTests(GitTestBase):
+    def test_ancestor_commit_is_already_applied(self):
+        head = gitutil.git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        self.assertTrue(gitutil.commit_already_applied(self.repo, "HEAD", head))
+
+    def test_equivalent_patch_is_already_applied(self):
+        self.write("file.txt", "changed\n")
+        source = self.commit("source")
+        gitutil.git(self.repo, "checkout", "-q", "-b", "target", f"{source}~1")
+        gitutil.git(self.repo, "cherry-pick", source)
+        self.assertTrue(gitutil.commit_already_applied(self.repo, "HEAD", source))
+
+
 class FakeApi:
     def __init__(self, pulls=None, commits=None):
         self._pulls = pulls or {}

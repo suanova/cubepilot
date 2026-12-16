@@ -179,7 +179,6 @@ def in_progress_operation(wt: str) -> str | None:
 
 
 _LENIENT_MARKER = re.compile(r"^(<{7}|\|{7}|>{7})(\s|$)")
-_STRICT_MARKER = re.compile(r"^(<{7}|={7}|\|{7}|>{7})(\s|$)")
 
 
 def _files_have_marker(wt: str, files: list[str], marker: re.Pattern) -> bool:
@@ -201,9 +200,8 @@ def has_text_conflict_markers(wt: str, files: list[str]) -> bool:
     return _files_have_marker(wt, files, _LENIENT_MARKER)
 
 
-def staged_file_has_conflict_markers(wt: str, files: list[str], include_separator: bool = False) -> bool:
-    marker = _STRICT_MARKER if include_separator else _LENIENT_MARKER
-    return _files_have_marker(wt, files, marker)
+def staged_file_has_conflict_markers(wt: str, files: list[str]) -> bool:
+    return _files_have_marker(wt, files, _LENIENT_MARKER)
 
 
 def diff_has_conflict_markers(wt: str, base_ref: str) -> list[str]:
@@ -273,6 +271,8 @@ def redact_secrets(text: str) -> str:
 
 
 def commit_already_applied(wt: str, base_ref: str, sha: str) -> bool:
+    if is_ancestor(wt, sha, base_ref):
+        return True
     proc = git(wt, "cherry", base_ref, sha, check=False)
     if proc.returncode != 0:
         return False
@@ -434,7 +434,7 @@ def pr_commits_for_cherrypick(api, workspace: str, pr: dict) -> list[str]:
     parents_line = git(workspace, "rev-list", "--parents", "-n", "1", merge_sha).stdout.strip()
     parents = parents_line.split()[1:]
     if len(parents) > 1:
-        out = git(workspace, "rev-list", "--reverse", f"{merge_sha}^1..{merge_sha}^2").stdout
+        out = git(workspace, "rev-list", "--reverse", "--no-merges", f"{merge_sha}^1..{merge_sha}^2").stdout
         return [line.strip() for line in out.splitlines() if line.strip()]
 
     pull_commit_count = int(pr.get("commits") or 0)

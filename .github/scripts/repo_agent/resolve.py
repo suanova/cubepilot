@@ -75,6 +75,23 @@ def _skip_or_abort(wt: str) -> bool:
     return False
 
 
+def _has_unauthorized_separator(wt: str, path: str) -> bool:
+    full = os.path.join(wt, path)
+    if not os.path.isfile(full):
+        return False
+    try:
+        with open(full, encoding="utf-8", errors="ignore") as fh:
+            if not any(line.rstrip("\r\n") == "=======" for line in fh):
+                return False
+    except OSError:
+        return False
+    for stage in (2, 3):
+        proc = git(wt, "show", f":{stage}:{path}", check=False)
+        if proc.returncode == 0 and any(line.strip() == "=======" for line in proc.stdout.splitlines()):
+            return False
+    return True
+
+
 def _attempt(
     workspace: str,
     repo: str,
@@ -87,12 +104,7 @@ def _attempt(
     verify_command: str,
     feedback: str,
 ) -> tuple[bool, str, str, str, list[str]]:
-    """Try one full replay/resolution attempt.
-
-    Returns (ok, reason_or_state, worktree, summary, resolved_files).
-    On success the worktree is kept and must be removed by the caller; on
-    failure it is cleaned up here.
-    """
+    """Try one replay/resolution attempt; returns (ok, state, worktree, summary, resolved_files)."""
     target_ref = f"refs/remotes/origin/{target}"
     if not resolve_ref(workspace, target_ref):
         return False, f"target branch '{target}' is not available locally", "", "", []
@@ -122,6 +134,11 @@ def _attempt(
                 return False, "auto-resolution is not configured (AGENT_LLM_BASE_URL / AGENT_LLM_MODEL / AGENT_LLM_API_KEY)", "", "", []
             if not has_text_conflict_markers(wt, conflicting):
                 return False, "conflict has no text markers (binary or modify/delete); resolve manually", "", "", []
+            pre_staged_new = {
+                line.strip()
+                for line in git(wt, "diff", "--cached", "--name-only", "--diff-filter=A").stdout.splitlines()
+                if line.strip()
+            }
             subjects = {}
             for commit_sha in shas:
                 if git(wt, "cat-file", "-e", f"{commit_sha}^{{commit}}", check=False).returncode == 0:
@@ -152,7 +169,9 @@ def _attempt(
                 reason = result.get("summary") or result.get("clarification") or result.get("status")
                 return False, f"agent did not resolve the conflict: {reason}", "", "", []
             summaries.append(redact_secrets(result.get("summary", "")))
-            if staged_file_has_conflict_markers(wt, conflicting, include_separator=True):
+            if staged_file_has_conflict_markers(wt, conflicting) or any(
+                _has_unauthorized_separator(wt, path) for path in conflicting
+            ):
                 return False, "conflict markers remain after agent resolution", "", "", []
             # Stage tracked resolutions plus new files the agent explicitly listed.
             declared: set[str] = set()
@@ -163,13 +182,20 @@ def _attempt(
                 norm = os.path.normpath(rel)
                 if os.path.isabs(rel) or norm.startswith(".."):
                     continue
-                declared.add(norm)
+                full = os.path.join(wt, norm)
+                if os.path.isdir(full) or norm == ".":
+                    return False, f"resolved_files must list files, not directories: {rel}", "", "", []
+                if os.path.isfile(full) or os.path.islink(full):
+                    declared.add(norm)
             staged_new = [
                 line.strip()
                 for line in git(wt, "diff", "--cached", "--name-only", "--diff-filter=A").stdout.splitlines()
                 if line.strip()
             ]
-            undeclared_staged = [path for path in staged_new if path not in declared]
+            undeclared_staged = [
+                path for path in staged_new
+                if path not in declared and path not in pre_staged_new
+            ]
             if undeclared_staged:
                 return (
                     False,
@@ -178,9 +204,8 @@ def _attempt(
                 )
             git(wt, "add", "-u")
             for norm in sorted(declared):
-                if os.path.exists(os.path.join(wt, norm)):
-                    git(wt, "add", "--", norm)
-                    resolved_files.add(norm)
+                git(wt, "add", "--", norm)
+                resolved_files.add(norm)
             untracked = git(wt, "ls-files", "--others", "--exclude-standard").stdout.splitlines()
             if untracked:
                 return (
@@ -448,8 +473,10 @@ def main() -> int:
             try:
                 api.post_comment(
                     pr_number,
-                    f"Cherry-pick to `{target}` could not open a PR: {exc}"
-                    + (f"\nRun: {run_url_value}" if run_url_value else ""),
+                    redact_secrets(
+                        f"Cherry-pick to `{target}` could not open a PR: {exc}"
+                        + (f"\nRun: {run_url_value}" if run_url_value else "")
+                    ),
                 )
             except GitHubError:
                 pass
