@@ -85,7 +85,14 @@ def _separator_count(lines) -> int:
     return sum(1 for line in lines if line.rstrip("\r\n") == "=======")
 
 
-def _has_unauthorized_separator(wt: str, path: str) -> bool:
+def _show_separator_count(wt: str, spec: str) -> int:
+    proc = git(wt, "show", spec, check=False)
+    if proc.returncode != 0:
+        return 0
+    return _separator_count(proc.stdout.splitlines())
+
+
+def _has_unauthorized_separator(wt: str, path: str, incoming_sha: str) -> bool:
     full = os.path.join(wt, path)
     if not os.path.isfile(full):
         return False
@@ -96,17 +103,10 @@ def _has_unauthorized_separator(wt: str, path: str) -> bool:
         return False
     if work_count == 0:
         return False
-    allowed = 0
-    stage_found = False
-    for stage in (2, 3):
-        proc = git(wt, "show", f":{stage}:{path}", check=False)
-        if proc.returncode == 0:
-            stage_found = True
-            allowed = max(allowed, _separator_count(proc.stdout.splitlines()))
-    if not stage_found:
-        head = git(wt, "show", f"HEAD:{path}", check=False)
-        if head.returncode == 0:
-            allowed = _separator_count(head.stdout.splitlines())
+    allowed = max(
+        _show_separator_count(wt, f":2:{path}") + _show_separator_count(wt, f":3:{path}"),
+        _show_separator_count(wt, f"HEAD:{path}") + _show_separator_count(wt, f"{incoming_sha}:{path}"),
+    )
     return work_count > allowed
 
 
@@ -188,7 +188,7 @@ def _attempt(
                 return False, f"agent did not resolve the conflict: {reason}", "", "", []
             summaries.append(redact_secrets(result.get("summary", "")))
             if staged_file_has_conflict_markers(wt, conflicting) or any(
-                _has_unauthorized_separator(wt, path) for path in conflicting
+                _has_unauthorized_separator(wt, path, sha) for path in conflicting
             ):
                 return False, "conflict markers remain after agent resolution", "", "", []
             # Stage tracked resolutions plus new files the agent explicitly listed.
@@ -198,7 +198,7 @@ def _attempt(
                 if not rel:
                     continue
                 norm = os.path.normpath(rel)
-                if os.path.isabs(rel) or norm.startswith(".."):
+                if os.path.isabs(rel) or norm == ".." or norm.startswith(".." + os.sep):
                     continue
                 full = os.path.join(wt, norm)
                 if os.path.isdir(full) or norm == ".":

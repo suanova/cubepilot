@@ -214,29 +214,10 @@ def staged_file_has_conflict_markers(wt: str, files: list[str]) -> bool:
 def diff_has_conflict_markers(wt: str, base_ref: str) -> list[str]:
     proc = git(wt, "diff", "--unified=0", f"{base_ref}...HEAD")
     bad = []
-    current_file = None
-    separator_cache: dict[str, bool] = {}
-
-    def base_has_separator(path: str) -> bool:
-        if path not in separator_cache:
-            show = git(wt, "show", f"{base_ref}:{path}", check=False)
-            separator_cache[path] = show.returncode != 0 or any(
-                line.rstrip("\r\n") == "=======" for line in show.stdout.splitlines()
-            )
-        return separator_cache[path]
-
     for line in proc.stdout.splitlines():
-        if line.startswith("+++ b/"):
-            current_file = line[len("+++ b/") :].strip()
-            continue
-        if line.startswith("+++ "):
-            current_file = None
-            continue
         if line.startswith("+") and not line.startswith("+++"):
             content = line[1:]
             if _LENIENT_MARKER.match(content):
-                bad.append(content)
-            elif content == "=======" and current_file and not base_has_separator(current_file):
                 bad.append(content)
     return bad
 
@@ -468,6 +449,7 @@ def pr_commits_for_cherrypick(api, workspace: str, pr: dict) -> list[str]:
         merge_commits = [line.strip() for line in out.splitlines() if line.strip()]
         if merge_commits:
             return merge_commits
+        raise GitError("merged PR contains only merge commits; cherry-pick it manually")
 
     pull_commit_count = int(pr.get("commits") or 0)
     if pull_commit_count <= 1:

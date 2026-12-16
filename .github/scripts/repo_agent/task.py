@@ -62,7 +62,7 @@ def _declared_paths(wt: str, result: dict) -> set[str]:
         if not rel:
             continue
         norm = os.path.normpath(rel)
-        if os.path.isabs(rel) or norm.startswith(".."):
+        if os.path.isabs(rel) or norm == ".." or norm.startswith(".." + os.sep):
             continue
         full = os.path.join(wt, norm)
         if norm == "." or os.path.isdir(full):
@@ -301,13 +301,11 @@ def main() -> int:
                     raise TaskError("agent's commits are not directly based on the base branch")
                 if git(wt, "rev-list", "--merges", f"{base_ref}..HEAD").stdout.strip():
                     raise TaskError("generated branch contains merge commits")
-                authors = [
-                    line.strip()
-                    for line in git(wt, "log", "--format=%ae%n%ce", f"{base_ref}..HEAD").stdout.splitlines()
-                    if line.strip()
-                ]
-                if any(author != BOT_EMAIL for author in authors):
-                    raise TaskError("generated commits are not authored by the agent")
+                identities = git(wt, "log", "--format=%ae%x00%ce", f"{base_ref}..HEAD").stdout.splitlines()
+                for identity in identities:
+                    parts = identity.split("\x00")
+                    if len(parts) != 2 or parts[0] != BOT_EMAIL or parts[1] != BOT_EMAIL:
+                        raise TaskError("generated commits are not authored by the agent")
             suffix = (run_id or _random_suffix()) + (
                 f"-{run_attempt}" if run_id and run_attempt else ""
             )
@@ -373,8 +371,7 @@ def main() -> int:
             f"- Model: `{llm.get('model', '')}`",
             f"- Summary: {result.get('summary', '')}",
         ])
-        if trigger != "mention":
-            body_lines.append(f"- Instruction: {instruction.splitlines()[0][:500]}")
+        body_lines.append(f"- Instruction: {instruction.splitlines()[0][:500]}")
         if resolved_files and action == "cherrypick":
             body_lines.append("- Auto-resolved files:")
             body_lines.extend(f"  - `{p}`" for p in resolved_files)
