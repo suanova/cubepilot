@@ -179,7 +179,7 @@ def in_progress_operation(wt: str) -> str | None:
 
 
 def has_text_conflict_markers(wt: str, files: list[str]) -> bool:
-    marker = re.compile(r"^(<{7}|>{7})(\s|$)")
+    marker = re.compile(r"^(<{7}|={7}|>{7})(\s|$)")
     for path in files:
         full = os.path.join(wt, path)
         if not os.path.isfile(full):
@@ -195,7 +195,7 @@ def has_text_conflict_markers(wt: str, files: list[str]) -> bool:
 
 
 def staged_file_has_conflict_markers(wt: str, files: list[str]) -> bool:
-    marker = re.compile(r"^(<{7}|>{7})(\s|$)")
+    marker = re.compile(r"^(<{7}|={7}|>{7})(\s|$)")
     for path in files:
         full = os.path.join(wt, path)
         if not os.path.isfile(full):
@@ -211,26 +211,63 @@ def staged_file_has_conflict_markers(wt: str, files: list[str]) -> bool:
 
 
 def diff_has_conflict_markers(wt: str, base_ref: str) -> list[str]:
+    marker = re.compile(r"^(<{7}|={7}|>{7})(\s|$)")
     proc = git(wt, "diff", "--unified=0", f"{base_ref}...HEAD")
     bad = []
     for line in proc.stdout.splitlines():
         if line.startswith("+") and not line.startswith("+++"):
             content = line[1:]
-            if content.startswith("<<<<<<< ") or content.startswith(">>>>>>> "):
+            if marker.match(content):
                 bad.append(content)
     return bad
+
+
+def _is_diff_header(line: str) -> bool:
+    return (
+        line.startswith("+++ b/")
+        or line.startswith('+++ "b/')
+        or line.startswith("+++ /dev/null")
+    )
 
 
 def scan_secrets(diff_text: str) -> list[str]:
     added = "\n".join(
         line[1:] for line in diff_text.splitlines()
-        if line.startswith("+") and not line.startswith("+++")
+        if line.startswith("+") and not _is_diff_header(line)
     )
     hits = []
     for pattern in SECRET_PATTERNS:
         if pattern.search(added):
             hits.append(pattern.pattern)
     return hits
+
+
+def add_assisted_by_to_range(wt: str, base_ref: str) -> None:
+    """Append the Assisted-by trailer to every commit in base_ref..HEAD."""
+    commits = rev_list(wt, f"{base_ref}..HEAD")
+    if not commits:
+        return
+    script = tempfile.NamedTemporaryFile("w", delete=False, suffix=".sh")
+    try:
+        script.write(
+            "#!/bin/sh\n"
+            "msg=$(git log -1 --format=%B)\n"
+            'case "$msg" in\n'
+            '  *"Assisted-by: Claude Code"*) ;;\n'
+            f"  *) git -c user.name='{BOT_NAME}' -c user.email='{BOT_EMAIL}' commit --amend --no-verify --no-edit -m \"$msg\n\nAssisted-by: Claude Code\" ;;\n"
+            "esac\n"
+        )
+        script.close()
+        os.chmod(script.name, 0o755)
+        env = identity_env()
+        env["GIT_SEQUENCE_EDITOR"] = "true"
+        env["GIT_EDITOR"] = "true"
+        git(wt, *identity_args(), "rebase", "--exec", script.name, base_ref, env=env)
+    finally:
+        try:
+            os.unlink(script.name)
+        except OSError:
+            pass
 
 
 def delete_remote_branch(wt: str, repo: str, token: str, branch: str) -> None:

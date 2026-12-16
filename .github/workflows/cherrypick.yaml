@@ -4,8 +4,8 @@
 #   @suanova-bot <instruction>         ask a question or dispatch a task
 #
 # The comment must be a PR or issue conversation comment by someone with write
-# access. Cherry-picks keep -x and open draft PRs for human review; nothing is
-# merged automatically. Conflicts are auto-resolved by a headless agent when
+# access. Cherry-picks keep -x and open PRs for human review (conflict-resolved
+# cherry-picks and agent tasks are drafts); nothing is merged automatically. Conflicts are auto-resolved by a headless agent when
 # LLM config is present, otherwise reported on the source PR. The
 # @suanova-bot mention runs the general agent: it may reply in-thread for
 # questions or open a draft PR for code work.

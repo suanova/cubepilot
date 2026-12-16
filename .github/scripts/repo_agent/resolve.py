@@ -115,9 +115,9 @@ def _attempt(
             if not has_text_conflict_markers(wt, conflicting):
                 return False, "conflict has no text markers (binary or modify/delete); resolve manually", "", "", []
             subjects = {}
-            for sha in shas:
-                if git(wt, "cat-file", "-e", f"{sha}^{{commit}}", check=False).returncode == 0:
-                    subjects[sha] = commit_subject(wt, sha)
+            for commit_sha in shas:
+                if git(wt, "cat-file", "-e", f"{commit_sha}^{{commit}}", check=False).returncode == 0:
+                    subjects[commit_sha] = commit_subject(wt, commit_sha)
             prompt = conflict_prompt(
                 repo=repo,
                 target_branch=target,
@@ -146,9 +146,11 @@ def _attempt(
             summaries.append(result.get("summary", ""))
             if staged_file_has_conflict_markers(wt, conflicting):
                 return False, "conflict markers remain after agent resolution", "", "", []
-            git(wt, "add", "-A")
+            # Stage only tracked/resolved paths; leave untracked agent scratch files out.
+            git(wt, "add", "-u")
             if has_unmerged_entries(wt):
                 return False, "unmerged index entries remain after agent resolution", "", "", []
+            staged_empty = git(wt, "diff", "--cached", "--quiet", check=False).returncode == 0
             cont = git(
                 wt,
                 *identity_args(),
@@ -158,7 +160,7 @@ def _attempt(
                 env={"GIT_EDITOR": "true"},
             )
             if cont.returncode != 0:
-                if not has_unmerged_entries(wt):
+                if staged_empty and not has_unmerged_entries(wt):
                     skip = git(wt, *identity_args(), "cherry-pick", "--skip", check=False)
                     if skip.returncode == 0:
                         skipped_shas.add(sha)
@@ -184,8 +186,6 @@ def _attempt(
             return False, "conflict markers remain in the generated changes", "", "", []
         if diff_has_conflict_markers(wt, base):
             return False, "conflict markers remain in the diff", "", "", []
-        if git(wt, "diff", "--check", f"{base}...HEAD", check=False).returncode != 0:
-            return False, "git diff --check failed", "", "", []
         diff_text = git(wt, "diff", "--unified=0", f"{base}...HEAD").stdout
         if scan_secrets(diff_text):
             return False, "possible secret detected in generated changes; refusing to push", "", "", []

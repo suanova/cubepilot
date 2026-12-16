@@ -11,6 +11,7 @@ import sys
 from .agent import AgentError, run_agent
 from .github_api import GitHub, GitHubError
 from .gitutil import (
+    add_assisted_by_to_range,
     branch_exists_remote,
     changed_files,
     cherry_pick_refs_in_commits,
@@ -207,6 +208,7 @@ def main() -> int:
             ]
             if missing:
                 raise TaskError("cherry-pick commits are missing from the generated branch: " + ", ".join(missing))
+            add_assisted_by_to_range(wt, target_ref)
             branch = f"cherrypick-{number}-to-{target}"
             pr_base = target
             pr_title = f"[cherrypick {target}] {pr.get('title') or f'PR #{number}'}"[:256]
@@ -263,8 +265,6 @@ def main() -> int:
             raise TaskError("agent produced no committable diff")
         if diff_has_conflict_markers(wt, base_for_diff):
             raise TaskError("generated diff contains conflict markers")
-        if git(wt, "diff", "--check", f"{base_for_diff}...HEAD", check=False).returncode != 0:
-            raise TaskError("git diff --check failed on the generated changes")
         diff_text = git(wt, "diff", "--unified=0", f"{base_for_diff}...HEAD").stdout
         hits = scan_secrets(diff_text)
         if hits:

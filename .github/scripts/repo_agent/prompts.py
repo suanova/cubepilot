@@ -115,8 +115,8 @@ How to act:
   * Move the worktree to the target branch with: git reset --hard refs/remotes/origin/<target>
   * Cherry-pick the listed source commits with -x, resolving conflicts if any, and leave the commits in
     place. Do not push.
-  * If the target already contains the change and cherry-pick reports nothing to do, handle it sensibly
-    and explain in summary.
+  * If the target already contains the change and cherry-pick reports nothing to do, do not create an
+    empty branch: return status="answered" with a short explanation in answer/summary instead.
 - If something is ambiguous or missing, use needs_clarification instead of guessing.
 - Run local build/tests when practical and report them in verification.
 

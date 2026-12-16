@@ -103,6 +103,23 @@ class CherryPickTests(GitTestBase):
             gitutil.worktree_remove(self.repo, wt)
 
 
+class TrailerRangeTests(GitTestBase):
+    def test_add_assisted_by_to_range(self):
+        self.write("file.txt", "first\n")
+        first = self.commit("first")
+        self.write("file.txt", "second\n")
+        second = self.commit("second")
+        gitutil.add_assisted_by_to_range(self.repo, f"{first}~1")
+        new_first = gitutil.git(self.repo, "rev-parse", "HEAD~1").stdout.strip()
+        first_msg = gitutil.commit_message(self.repo, new_first)
+        second_msg = gitutil.commit_message(self.repo, "HEAD")
+        self.assertIn("Assisted-by: Claude Code", first_msg)
+        self.assertIn("Assisted-by: Claude Code", second_msg)
+        self.assertEqual(len(gitutil.rev_list(self.repo, f"{first}~1..HEAD")), 2)
+        self.assertNotEqual(new_first, first)
+        self.assertNotEqual(gitutil.git(self.repo, "rev-parse", "HEAD").stdout.strip(), second)
+
+
 class FakeApi:
     def __init__(self, pulls=None, commits=None):
         self._pulls = pulls or {}
