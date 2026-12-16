@@ -28,10 +28,7 @@ jobs:
       issues: write          # issue comments and PR conversation comments
     if: >
       github.event.comment.user.type != 'Bot' &&
-      !endsWith(github.event.comment.user.login, '[bot]') &&
-      (startsWith(github.event.comment.body, '/cherrypick') ||
-       startsWith(github.event.comment.body, '/cherry-pick') ||
-       startsWith(github.event.comment.body, '@suanova-bot'))
+      !endsWith(github.event.comment.user.login, '[bot]')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:

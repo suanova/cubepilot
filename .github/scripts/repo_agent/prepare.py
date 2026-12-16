@@ -55,6 +55,15 @@ def main() -> int:
     is_pr = "pull_request" in issue
 
     api = GitHub(token, repo)
+    parse_error: CommandError | None = None
+    command = None
+    try:
+        command = parse_comment(body)
+    except CommandError as exc:
+        parse_error = exc
+    if parse_error is None and command is None:
+        return 0
+
     try:
         permission = api.get_permission(actor)
     except GitHubError as exc:
@@ -62,19 +71,15 @@ def main() -> int:
         return 0
     if permission not in ("admin", "maintain", "write"):
         return 0
-
-    try:
-        command = parse_comment(body)
-    except CommandError as exc:
+    if parse_error is not None:
         prefix = (
             "Cherry-pick skipped"
             if body.lstrip("\ufeff \t\r\n").startswith(CHERRYPICK_COMMANDS)
             else "Task skipped"
         )
-        _reject(api, number, f"{prefix}: {exc}")
+        _reject(api, number, f"{prefix}: {parse_error}")
         return 0
-    if command is None:
-        return 0
+    assert command is not None
 
     if command.kind == "cherrypick":
         if not is_pr:

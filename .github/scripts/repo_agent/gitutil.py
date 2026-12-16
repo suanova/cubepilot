@@ -32,6 +32,9 @@ def _clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
         "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
         "HOME": os.environ.get("HOME", "/tmp"),
         "LANG": "C.UTF-8",
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "core.quotePath",
+        "GIT_CONFIG_VALUE_0": "false",
     }
     if extra:
         env.update(extra)
@@ -52,6 +55,8 @@ def git(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=not binary,
+        encoding=None if binary else "utf-8",
+        errors=None if binary else "replace",
     )
     if check and proc.returncode != 0:
         stderr = proc.stderr if proc.stderr else ""
@@ -69,9 +74,11 @@ def auth_env(token: str, repo: str) -> dict[str, str]:
     """Git env that authenticates HTTPS fetches/pushes without persisting the token."""
     auth = base64.b64encode(f"x-access-token:{token}".encode()).decode()
     return {
-        "GIT_CONFIG_COUNT": "1",
-        "GIT_CONFIG_KEY_0": f"http.https://github.com/.extraheader",
-        "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {auth}",
+        "GIT_CONFIG_COUNT": "2",
+        "GIT_CONFIG_KEY_0": "core.quotePath",
+        "GIT_CONFIG_VALUE_0": "false",
+        "GIT_CONFIG_KEY_1": "http.https://github.com/.extraheader",
+        "GIT_CONFIG_VALUE_1": f"AUTHORIZATION: basic {auth}",
     }
 
 
@@ -230,6 +237,23 @@ def _spec_separator_count(wt: str, spec: str) -> int:
     return sum(1 for line in text.splitlines() if line.rstrip("\r\n") == "=======")
 
 
+def _commit_added_separator_count(wt: str, sha: str, path: str) -> int:
+    proc = git(
+        wt,
+        "diff",
+        "--unified=0",
+        f"{sha}^..{sha}",
+        "--",
+        path,
+        check=False,
+        binary=True,
+    )
+    if proc.returncode != 0:
+        return 0
+    text = proc.stdout.decode("utf-8", "ignore")
+    return sum(1 for line in text.splitlines() if line == "+=======")
+
+
 def unauthorized_separator_files(
     wt: str, files: list[str], base_ref: str, incoming_refs: list[str]
 ) -> list[str]:
@@ -245,10 +269,10 @@ def unauthorized_separator_files(
             continue
         if work_count == 0:
             continue
-        incoming = max(
-            [_spec_separator_count(wt, f"{ref}:{path}") for ref in incoming_refs] or [0]
-        )
-        allowed = _spec_separator_count(wt, f"{base_ref}:{path}") + incoming
+        added = 0
+        for ref in dict.fromkeys(incoming_refs):
+            added += _commit_added_separator_count(wt, ref, path)
+        allowed = _spec_separator_count(wt, f"{base_ref}:{path}") + added
         if work_count > allowed:
             bad.append(path)
     return bad

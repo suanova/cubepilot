@@ -295,17 +295,14 @@ def main() -> int:
             referenced: list[str] = []
             for commit_sha in added_commits:
                 message = commit_message(wt, commit_sha)
-                matches = re.findall(r"cherry picked from commit ([0-9a-f]{7,40})", message)
-                if len(matches) != 1:
-                    raise TaskError("generated commit is not a single cherry-pick: " + commit_sha)
-                ref = matches[0]
+                matches = re.findall(r"\(cherry picked from commit ([0-9a-f]{7,40})\)", message)
                 matched = [
-                    sha for sha in commits_to_pick
+                    sha for ref in matches for sha in commits_to_pick
                     if sha == ref or sha.startswith(ref) or ref.startswith(sha)
                 ]
                 if not matched:
-                    raise TaskError("generated branch contains cherry-pick of unexpected commit: " + ref)
-                referenced.append(matched[0])
+                    raise TaskError("generated branch contains non-cherry-pick commit: " + commit_sha)
+                referenced.extend(matched)
             if len(referenced) != len(set(referenced)):
                 raise TaskError("generated branch contains duplicate cherry-pick commits")
             add_assisted_by_to_range(wt, target_ref)

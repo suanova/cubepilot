@@ -9,6 +9,7 @@ import sys
 from .agent import AgentError, run_agent
 from .github_api import GitHub, GitHubError
 from .gitutil import (
+    _commit_added_separator_count,
     abort_cherry_pick,
     amend_with_assisted_by,
     branch_exists_remote,
@@ -31,6 +32,7 @@ from .gitutil import (
     rev_list,
     scan_secrets,
     staged_file_has_conflict_markers,
+    unauthorized_separator_files,
     unmerged_files,
     worktree_add,
     worktree_remove,
@@ -104,11 +106,15 @@ def _has_unauthorized_separator(wt: str, path: str, incoming_sha: str) -> bool:
         return False
     if work_count == 0:
         return False
-    allowed = max(
-        _show_separator_count(wt, f":2:{path}") + _show_separator_count(wt, f":3:{path}"),
-        _show_separator_count(wt, f"HEAD:{path}") + _show_separator_count(wt, f"{incoming_sha}:{path}"),
+    s1 = _show_separator_count(wt, f":1:{path}")
+    s2 = _show_separator_count(wt, f":2:{path}")
+    s3 = _show_separator_count(wt, f":3:{path}")
+    allowed_stage = s2 + max(0, s3 - s1)
+    allowed_head = (
+        _show_separator_count(wt, f"HEAD:{path}")
+        + _commit_added_separator_count(wt, incoming_sha, path)
     )
-    return work_count > allowed
+    return work_count > max(allowed_stage, allowed_head)
 
 
 def _attempt(
@@ -194,7 +200,7 @@ def _attempt(
                 return False, "conflict markers remain after agent resolution", "", "", []
             edited_tracked = [
                 line.strip()
-                for line in git(wt, "diff", "--name-only").stdout.splitlines()
+                for line in git(wt, "diff", "--name-only", "HEAD").stdout.splitlines()
                 if line.strip()
             ]
             resolved_files.update(edited_tracked)
@@ -278,6 +284,9 @@ def _attempt(
             return False, "conflict markers remain in the generated changes", "", "", []
         if diff_has_conflict_markers(wt, base):
             return False, "conflict markers remain in the diff", "", "", []
+        bad_sep = unauthorized_separator_files(wt, files, base, shas)
+        if bad_sep:
+            return False, "conflict separators remain in: " + ", ".join(bad_sep), "", "", []
         diff_text = git(wt, "diff", "--unified=0", f"{base}...HEAD").stdout
         if scan_secrets(diff_text):
             return False, "possible secret detected in generated changes; refusing to push", "", "", []
