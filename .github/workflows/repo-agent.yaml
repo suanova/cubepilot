@@ -1,4 +1,4 @@
-# Comment-driven repo automation:
+# Comment-driven repo agent:
 #
 #   /cherrypick release-2.0            (or /cherry-pick, quotes allowed)
 #   @suanova-bot <instruction>         ask a question or dispatch a task
@@ -10,7 +10,7 @@
 # @suanova-bot mention runs the general agent: it may reply in-thread for
 # questions or open a draft PR for code work.
 
-name: cherrypick
+name: repo-agent
 
 on:
   issue_comment:
@@ -19,7 +19,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: cherrypick-${{ github.event.issue.number }}
+  group: repo-agent-${{ github.event.issue.number }}
   cancel-in-progress: false
   # Workflow-level concurrency also sees ordinary comments (including the bot's
   # own summary); the default single pending slot would let a later one cancel a queued run.
