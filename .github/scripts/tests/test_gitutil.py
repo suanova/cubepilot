@@ -1,0 +1,168 @@
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from repo_agent import gitutil
+from repo_agent.resolve import failed_targets
+
+
+class GitTestBase(unittest.TestCase):
+    def setUp(self):
+        self.repo = tempfile.mkdtemp(prefix="repo-agent-test-")
+        gitutil.git(self.repo, "init", "-q")
+        gitutil.git(self.repo, "config", "user.name", "Test")
+        gitutil.git(self.repo, "config", "user.email", "test@example.com")
+        self.write("file.txt", "line1\nline2\nline3\n")
+        gitutil.git(self.repo, "add", "file.txt")
+        gitutil.git(self.repo, "commit", "-q", "-m", "base")
+
+    def tearDown(self):
+        shutil.rmtree(self.repo, ignore_errors=True)
+
+    def write(self, name, content):
+        path = os.path.join(self.repo, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        return path
+
+    def commit(self, message):
+        gitutil.git(self.repo, "add", "-A")
+        gitutil.git(self.repo, "commit", "-q", "-m", message)
+        return gitutil.git(self.repo, "rev-parse", "HEAD").stdout.strip()
+
+
+class ValidationTests(GitTestBase):
+    def test_validate_branch_name(self):
+        self.assertTrue(gitutil.validate_branch_name("release-2.0", self.repo))
+        self.assertFalse(gitutil.validate_branch_name("bad name", self.repo))
+        self.assertFalse(gitutil.validate_branch_name("-evil", self.repo))
+        self.assertFalse(gitutil.validate_branch_name("", self.repo))
+
+    def test_scan_secrets(self):
+        self.assertTrue(gitutil.scan_secrets("+token = ghp_1234567890abcdefghijklmnopqrstuvwxyz"))
+        self.assertTrue(gitutil.scan_secrets("+-----BEGIN RSA PRIVATE KEY-----"))
+        self.assertTrue(gitutil.scan_secrets('+api_key = "' + "a" * 30 + '"'))
+        self.assertFalse(gitutil.scan_secrets("+normal code line\n+return value"))
+
+    def test_diff_has_conflict_markers(self):
+        self.write("file.txt", "line1\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> abc\nline3\n")
+        sha = self.commit("conflict markers")
+        bad = gitutil.diff_has_conflict_markers(self.repo, f"{sha}~1")
+        self.assertTrue(bad)
+
+    def test_changed_files(self):
+        self.write("file.txt", "changed\n")
+        sha = self.commit("change")
+        self.assertEqual(gitutil.changed_files(self.repo, f"{sha}~1"), ["file.txt"])
+
+
+class CherryPickTests(GitTestBase):
+    def test_conflict_continue_keeps_x_and_trailer(self):
+        branch = gitutil.git(self.repo, "symbolic-ref", "--short", "HEAD").stdout.strip()
+        self.write("file.txt", "line1\ntarget\nline3\n")
+        target_sha = self.commit("target change")
+
+        gitutil.git(self.repo, "checkout", "-q", "-b", "feature", f"{target_sha}~1")
+        self.write("file.txt", "line1\nsource\nline3\n")
+        source_sha = self.commit("source change")
+
+        wt = gitutil.worktree_add(self.repo, target_sha)
+        try:
+            conflict, skipped = gitutil.cherry_pick(wt, [source_sha])
+            self.assertTrue(conflict)
+            self.assertFalse(skipped)
+            self.assertEqual(gitutil.unmerged_files(wt), ["file.txt"])
+            self.assertTrue(gitutil.has_text_conflict_markers(wt, ["file.txt"]))
+            with open(os.path.join(wt, "file.txt"), "w", encoding="utf-8") as fh:
+                fh.write("line1\nresolved\nline3\n")
+            gitutil.git(wt, "add", "file.txt")
+            self.assertFalse(gitutil.has_unmerged_entries(wt))
+            gitutil.continue_cherry_pick(wt)
+            gitutil.amend_with_assisted_by(wt)
+            message = gitutil.commit_message(wt, "HEAD")
+            self.assertIn(f"(cherry picked from commit {source_sha})", message)
+            self.assertIn("Assisted-by: Claude Code", message)
+        finally:
+            gitutil.worktree_remove(self.repo, wt)
+
+    def test_already_applied_commit_is_skipped(self):
+        self.write("file.txt", "line1\nnew\nline3\n")
+        source_sha = self.commit("source change")
+        wt = gitutil.worktree_add(self.repo, "HEAD")
+        try:
+            conflict, skipped = gitutil.cherry_pick(wt, [source_sha])
+            self.assertFalse(conflict)
+            self.assertTrue(skipped)
+        finally:
+            gitutil.worktree_remove(self.repo, wt)
+
+
+class FakeApi:
+    def __init__(self, pulls=None, commits=None):
+        self._pulls = pulls or {}
+        self._commits = commits or []
+
+    def get_commit_pulls(self, sha):
+        return self._pulls.get(sha, [])
+
+    def list_pull_commits(self, number):
+        return self._commits
+
+
+class PrCommitsTests(GitTestBase):
+    def test_squash_commit(self):
+        self.write("file.txt", "squashed\n")
+        squash_sha = self.commit("feat: squashed (#1)")
+        api = FakeApi(pulls={squash_sha: [{"number": 1}]})
+        commits = gitutil.pr_commits_for_cherrypick(
+            api, self.repo, {"number": 1, "merge_commit_sha": squash_sha, "commits": 1}
+        )
+        self.assertEqual(commits, [squash_sha])
+
+    def test_merge_commit(self):
+        main_branch = gitutil.git(self.repo, "symbolic-ref", "--short", "HEAD").stdout.strip()
+        gitutil.git(self.repo, "checkout", "-q", "-b", "feature")
+        self.write("file.txt", "feature\n")
+        feature_sha = self.commit("feature change")
+        gitutil.git(self.repo, "checkout", "-q", main_branch)
+        self.write("other.txt", "main\n")
+        self.commit("main change")
+        gitutil.git(self.repo, "merge", "-q", "--no-ff", "feature", "-m", "Merge feature")
+        merge_sha = gitutil.git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        commits = gitutil.pr_commits_for_cherrypick(
+            FakeApi(), self.repo, {"number": 2, "merge_commit_sha": merge_sha, "commits": 1}
+        )
+        self.assertEqual(commits, [feature_sha])
+
+    def test_move_commit_uses_rebase_range(self):
+        gitutil.git(self.repo, "checkout", "-q", "-b", "feature")
+        self.write("a.txt", "a\n")
+        first_sha = self.commit("a")
+        self.write("b.txt", "b\n")
+        tip_sha = self.commit("b")
+        api = FakeApi(pulls={first_sha: [{"number": 3}], tip_sha: [{"number": 3}]})
+        commits = gitutil.pr_commits_for_cherrypick(
+            api,
+            self.repo,
+            {"number": 3, "merge_commit_sha": tip_sha, "commits": 2},
+        )
+        self.assertEqual(commits, [first_sha, tip_sha])
+
+
+class ResolveParseTests(unittest.TestCase):
+    def test_failed_targets(self):
+        raw = "release-2.0=false\nrelease-2.1=true\nrelease/2.2=false"
+        self.assertEqual(failed_targets(raw), ["release-2.0", "release/2.2"])
+
+    def test_failed_targets_with_equals_in_name(self):
+        raw = "branch=weird=false\nother=true"
+        self.assertEqual(failed_targets(raw), ["branch=weird"])
+
+
+if __name__ == "__main__":
+    unittest.main()

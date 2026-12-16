@@ -1,12 +1,15 @@
-# Cherry-pick a merged main PR to other branches on request:
+# Comment-driven repo automation:
 #
-#   /cherrypick release-2.0
+#   /cherrypick release-2.0            (or /cherry-pick, quotes allowed)
+#   /task "<instruction>"              explicit agent task
+#   @suanova-bot <instruction>         ask a question or dispatch a task
 #
-# The comment must be on a merged PR whose base is main, by someone with write
-# access. Each target branch must already exist. The cherry-pick keeps the
-# original commit reference (-x) and opens a PR for human review; nothing is
-# merged automatically. The design is in
-# docs/superpowers/specs/2026-10-26-cherrypick-action-design.md.
+# The comment must be a PR or issue conversation comment by someone with write
+# access. Cherry-picks keep -x and open draft PRs for human review; nothing is
+# merged automatically. Conflicts are auto-resolved by a headless agent when
+# LLM config is present, otherwise reported on the source PR. /task and the
+# @suanova-bot mention run the general agent: it may reply in-thread for
+# questions or open a draft PR for code work.
 
 name: cherrypick
 
@@ -30,96 +33,45 @@ jobs:
     # only issues:write.
     permissions:
       contents: read
-      pull-requests: write   # gh pr comment on the source PR
-      issues: write          # PR conversation comments also accept the issues scope
-    # The body is parsed again below; this only skips unrelated comments.
+      pull-requests: write   # PR conversation comments
+      issues: write          # issue comments and PR conversation comments
     if: >
-      github.event.issue.pull_request &&
-      startsWith(github.event.comment.body, '/cherrypick')
+      github.event.comment.user.type != 'Bot' &&
+      !endsWith(github.event.comment.user.login, '[bot]') &&
+      (startsWith(github.event.comment.body, '/cherrypick') ||
+       startsWith(github.event.comment.body, '/cherry-pick') ||
+       startsWith(github.event.comment.body, '/task') ||
+       startsWith(github.event.comment.body, '@suanova-bot') ||
+       startsWith(github.event.comment.body, '@suanova-agent'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
+      command: ${{ steps.validate.outputs.command }}
+      trigger: ${{ steps.validate.outputs.trigger }}
       targets: ${{ steps.validate.outputs.targets }}
+      instruction_b64: ${{ steps.validate.outputs.instruction_b64 }}
+      base_branch: ${{ steps.validate.outputs.base_branch }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Validate comment
         id: validate
         env:
           GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.issue.number }}
-          ACTOR: ${{ github.event.comment.user.login }}
-          COMMENT_BODY: ${{ github.event.comment.body }}
-        run: |
-          set -euo pipefail
-
-          reply()  { gh pr comment "$PR_NUMBER" --repo "$REPO" --body "$1"; }
-          reject() { reply "Cherry-pick skipped: $1"; exit 0; }
-
-          # On a public repo author_association=MEMBER does not imply write
-          # access, so ask for the repository permission instead.
-          permission=$(gh api "repos/$REPO/collaborators/$ACTOR/permission" --jq .permission 2>/dev/null || true)
-          case "$permission" in
-            admin|maintain|write) ;;
-            *) exit 0 ;;   # silent for arbitrary commenters
-          esac
-
-          # Only the first line is read. Glob characters are invalid in refs, so
-          # disable pathname expansion and keep a target like 'release-*' literal.
-          set -f
-          first_line=${COMMENT_BODY%%$'\n'*}
-          first_line=${first_line%$'\r'}
-          read -r command rest <<<"$first_line" || true
-          if [ "$command" != /cherrypick ] || [ -z "${rest//[[:space:]]/}" ]; then
-            reject "expected '/cherrypick <target-branch>...' on the first line"
-          fi
-          targets=()
-          for branch in $rest; do
-            if [ "$branch" = main ]; then
-              reject 'cannot cherry-pick into main'
-            fi
-            if ! git check-ref-format --branch "$branch" >/dev/null 2>&1; then
-              reject "'$branch' is not a valid branch name"
-            fi
-            targets+=("$branch")
-          done
-          targets="${targets[*]}"
-
-          info=$(gh pr view "$PR_NUMBER" --repo "$REPO" --json mergedAt,baseRefName,headRefName)
-          if [ "$(jq -r 'if .mergedAt then "true" else "false" end' <<<"$info")" != true ]; then
-            reject "PR #$PR_NUMBER is not merged."
-          fi
-          base=$(jq -r .baseRefName <<<"$info")
-          if [ "$base" != main ]; then
-            reject "only PRs merged into main can be cherry-picked (this one targets '$base')."
-          fi
-
-          # The action drops any target equal to the head branch name,
-          # regardless of which repository the head branch lives in.
-          head=$(jq -r .headRefName <<<"$info")
-          for branch in $targets; do
-            if [ "$branch" = "$head" ]; then
-              reject "'$branch' matches this PR's head branch; the cherry-pick action would skip it."
-            fi
-          done
-
-          # ls-remote avoids URL-encoding a branch name with slashes in an API path.
-          for branch in $targets; do
-            if ! git ls-remote --exit-code --heads origin "refs/heads/$branch" >/dev/null 2>&1; then
-              reject "target branch '$branch' does not exist."
-            fi
-          done
-
-          echo "targets=$targets" >> "$GITHUB_OUTPUT"
+          LLM_BASE_URL: ${{ vars.AGENT_LLM_BASE_URL || vars.CUBEPILOT_LLM_ENDPOINT }}
+          LLM_MODEL: ${{ vars.AGENT_LLM_MODEL || vars.CUBEPILOT_LLM_MODEL }}
+          LLM_API_KEY: ${{ secrets.AGENT_LLM_API_KEY || secrets.CUBEPILOT_LLM_APIKEY }}
+        run: python3 .github/scripts/repo_agent.py prepare
 
   cherrypick:
     name: Cherry-pick to ${{ needs.prepare.outputs.targets }}
     needs: prepare
-    if: needs.prepare.outputs.targets != ''
+    if: needs.prepare.outputs.command == 'cherrypick'
     permissions: {}   # writes only through the App token
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       # A PR opened with GITHUB_TOKEN triggers no workflows, so its CI would
       # never run. contents:write lets the push through; pull-requests:write
@@ -140,6 +92,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           token: ${{ steps.app-token.outputs.token }}
+          fetch-depth: 0
 
       - name: Create cherry-pick PRs
         id: backport
@@ -156,77 +109,91 @@ jobs:
           # bypass the prepare job (e.g. a "backport main" label).
           label_pattern: ''
 
-      # backport-action reports the failure but not the conflicting files (they
-      # are only in its log). Replay the cherry-pick it tried and post them.
-      - name: Report conflicting files
+      # backport-action reports the failure but not the conflicting files.
+      # Replay the failed targets, let the agent resolve conflicts, and open
+      # draft PRs (or report the failure with conflicting files).
+      - name: Remove checkout credentials before agent runs
+        if: steps.backport.outputs.was_successful == 'false'
+        run: |
+          set -euo pipefail
+          git config --local --unset-all 'http.https://github.com/.extraheader' || true
+          git config --global --unset-all 'http.https://github.com/.extraheader' || true
+
+      - name: Set up Node for Claude Code CLI
+        if: steps.backport.outputs.was_successful == 'false'
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Install Claude Code CLI
+        if: steps.backport.outputs.was_successful == 'false'
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/claude-cli" --no-audit --no-fund @anthropic-ai/claude-code@2.1.348
+
+      - name: Resolve cherry-pick conflicts
         if: steps.backport.outputs.was_successful == 'false'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.issue.number }}
           TARGETS: ${{ steps.backport.outputs.was_successful_by_target }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          LLM_BASE_URL: ${{ vars.AGENT_LLM_BASE_URL || vars.CUBEPILOT_LLM_ENDPOINT }}
+          LLM_MODEL: ${{ vars.AGENT_LLM_MODEL || vars.CUBEPILOT_LLM_MODEL }}
+          LLM_API_KEY: ${{ secrets.AGENT_LLM_API_KEY || secrets.CUBEPILOT_LLM_APIKEY }}
+          VERIFY_COMMAND: ${{ vars.AGENT_VERIFY_COMMAND }}
+          CLAUDE_BIN: ${{ runner.temp }}/claude-cli/node_modules/.bin/claude
+        run: python3 .github/scripts/repo_agent.py resolve
+
+  agent:
+    name: Run agent task
+    needs: prepare
+    if: needs.prepare.outputs.command == 'task'
+    permissions:
+      issues: write         # GITHUB_TOKEN posts comments (the App has no issues permission)
+      pull-requests: write  # PR conversation comments
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Mint SUANOVA_BOT token
+        id: app-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ vars.SUANOVA_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.SUANOVA_BOT_APP_PRIVATE_KEY }}
+          owner: suanova
+          repositories: cubepilot
+          permission-contents: write
+          permission-pull-requests: write
+
+      - uses: actions/checkout@v7
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Node for Claude Code CLI
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Install Claude Code CLI
         run: |
           set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/claude-cli" --no-audit --no-fund @anthropic-ai/claude-code@2.1.348
 
-          # The action's failure comment carries the exact commits it tried.
-          # Comments come back oldest first; keep the summary for this run.
-          shas=$(gh api "repos/$REPO/issues/$PR_NUMBER/comments" --paginate --slurp \
-            | jq -r --arg run_url "$RUN_URL" \
-              '[.[][] | select(.user.login == "suanova-bot[bot]" and (.body | contains($run_url)))] | last | .body // empty' \
-            | grep -oE 'git cherry-pick -x [0-9a-f ]+' | head -1 \
-            | sed 's/^git cherry-pick -x //') || true
-          if [ -z "$shas" ]; then
-            echo "No cherry-pick command in the action comment; nothing to replay."
-            exit 0
-          fi
-
-          # A shallow checkout cannot resolve the merged commits; deepen it once.
-          git fetch --quiet --unshallow origin 2>/dev/null || git fetch --quiet origin
-
-          while IFS= read -r record; do
-            case "$record" in
-              *"=false") target=${record%"=false"} ;;
-              *) continue ;;
-            esac
-            [ -n "$target" ] || continue
-
-            if ! git fetch --quiet origin "refs/heads/$target"; then
-              echo "Could not fetch $target; skipping"
-              continue
-            fi
-            wt=$(mktemp -d)
-            rmdir "$wt"
-            git worktree add --detach "$wt" FETCH_HEAD >/dev/null
-
-            git_id=(-c user.name='github-actions[bot]' -c user.email='github-actions[bot]@users.noreply.github.com')
-            files=""
-            for sha in $shas; do
-              if git -C "$wt" "${git_id[@]}" cherry-pick -x "$sha" >/dev/null 2>&1; then
-                continue
-              fi
-              files=$(git -C "$wt" diff --name-only --diff-filter=U)
-              if [ -n "$files" ]; then
-                break
-              fi
-              # Already-applied commits leave nothing to pick; skip and continue,
-              # as the backport action does.
-              git -C "$wt" cherry-pick --skip >/dev/null 2>&1 || \
-                git -C "$wt" cherry-pick --abort >/dev/null 2>&1 || true
-            done
-            git -C "$wt" cherry-pick --abort >/dev/null 2>&1 || true
-            if [ -n "$files" ]; then
-              body=$(mktemp)
-              {
-                echo "Cherry-pick to \`$target\` failed; conflicting files:"
-                echo
-                printf '%s\n' "$files" | sed 's/^/- `/; s/$/`/'
-                echo
-                echo "Run: $RUN_URL"
-              } > "$body"
-              gh pr comment "$PR_NUMBER" --repo "$REPO" --body-file "$body"
-              rm -f "$body"
-            fi
-            git worktree remove --force "$wt" >/dev/null 2>&1 || true
-          done <<<"$TARGETS"
+      - name: Run agent task
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          COMMENT_TOKEN: ${{ github.token }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          TRIGGER: ${{ needs.prepare.outputs.trigger }}
+          INSTRUCTION_B64: ${{ needs.prepare.outputs.instruction_b64 }}
+          BASE_BRANCH: ${{ needs.prepare.outputs.base_branch }}
+          LLM_BASE_URL: ${{ vars.AGENT_LLM_BASE_URL || vars.CUBEPILOT_LLM_ENDPOINT }}
+          LLM_MODEL: ${{ vars.AGENT_LLM_MODEL || vars.CUBEPILOT_LLM_MODEL }}
+          LLM_API_KEY: ${{ secrets.AGENT_LLM_API_KEY || secrets.CUBEPILOT_LLM_APIKEY }}
+          VERIFY_COMMAND: ${{ vars.AGENT_VERIFY_COMMAND }}
+          CLAUDE_BIN: ${{ runner.temp }}/claude-cli/node_modules/.bin/claude
+        run: python3 .github/scripts/repo_agent.py task

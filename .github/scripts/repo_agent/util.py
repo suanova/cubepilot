@@ -1,0 +1,58 @@
+"""Shared helpers for agent flows."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import tempfile
+
+
+def tail(text: str, limit: int = 2000) -> str:
+    text = (text or "").strip()
+    if len(text) <= limit:
+        return text
+    return "...(truncated)...\n" + text[-limit:]
+
+
+def run_verify_command(cwd: str, command: str, timeout: int = 900) -> tuple[bool, str]:
+    if not command or not command.strip():
+        return True, ""
+    home = tempfile.mkdtemp(prefix="repo-agent-verify-")
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "HOME": home,
+        "LANG": "C.UTF-8",
+    }
+    try:
+        proc = subprocess.run(
+            ["sh", "-c", command],
+            cwd=cwd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=timeout,
+        )
+        return proc.returncode == 0, tail(proc.stdout, 4000)
+    except subprocess.TimeoutExpired:
+        return False, f"verification command timed out after {timeout}s"
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+
+
+def run_url() -> str:
+    server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    run_id = os.environ.get("GITHUB_RUN_ID", "")
+    if repo and run_id:
+        return f"{server}/{repo}/actions/runs/{run_id}"
+    return ""
+
+
+def pr_link(repo: str, number: int) -> str:
+    return f"https://github.com/{repo}/pull/{number}"
+
+
+def issue_link(repo: str, number: int) -> str:
+    return f"https://github.com/{repo}/issues/{number}"

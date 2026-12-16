@@ -1,0 +1,146 @@
+import base64
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from repo_agent import prepare
+
+
+class FakeGitHub:
+    def __init__(self, permission="write", pull=None, issue=None, repo=None):
+        self.permission = permission
+        self.pull = pull or {}
+        self.issue = issue or {}
+        self.repo = repo or {"default_branch": "main"}
+        self.comments = []
+
+    def get_permission(self, actor):
+        return self.permission
+
+    def get_pull(self, number):
+        return self.pull
+
+    def get_repo(self):
+        return self.repo
+
+    def post_comment(self, number, body):
+        self.comments.append(body)
+
+
+class PrepareTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="repo-agent-prepare-test-")
+        self.event_path = os.path.join(self.tmp, "event.json")
+        self.output_path = os.path.join(self.tmp, "output.txt")
+        self.env_backup = os.environ.copy()
+        os.environ.update(
+            {
+                "GH_TOKEN": "token",
+                "GITHUB_REPOSITORY": "owner/repo",
+                "GITHUB_EVENT_PATH": self.event_path,
+                "GITHUB_OUTPUT": self.output_path,
+                "GITHUB_WORKSPACE": self.tmp,
+                "LLM_BASE_URL": "",
+                "LLM_MODEL": "",
+                "LLM_API_KEY": "",
+            }
+        )
+
+    def tearDown(self):
+        os.environ.clear()
+        os.environ.update(self.env_backup)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def write_event(self, body, is_pr=True, issue_overrides=None):
+        issue = {"number": 7, "title": "T"}
+        if is_pr:
+            issue["pull_request"] = {}
+        if issue_overrides:
+            issue.update(issue_overrides)
+        event = {
+            "issue": issue,
+            "comment": {"body": body, "user": {"login": "alice", "type": "User"}},
+        }
+        with open(self.event_path, "w", encoding="utf-8") as fh:
+            json.dump(event, fh)
+
+    def outputs(self):
+        if not os.path.exists(self.output_path):
+            return {}
+        out = {}
+        with open(self.output_path, encoding="utf-8") as fh:
+            for line in fh:
+                if "=" in line:
+                    key, value = line.rstrip("\n").split("=", 1)
+                    out[key] = value
+        return out
+
+    def run_prepare(self, fake_gh, branch_exists=True):
+        with mock.patch.object(prepare, "GitHub", return_value=fake_gh), mock.patch.object(
+            prepare, "branch_exists_remote", return_value=branch_exists
+        ):
+            rc = prepare.main()
+        return rc
+
+    def test_cherrypick_alias_quotes_outputs_targets(self):
+        self.write_event('/cherry-pick "release-2.0" release-2.1')
+        gh = FakeGitHub(
+            pull={
+                "merged_at": "2026-01-01T00:00:00Z",
+                "base": {"ref": "main"},
+                "head": {"ref": "feature-x"},
+            }
+        )
+        self.assertEqual(self.run_prepare(gh), 0)
+        out = self.outputs()
+        self.assertEqual(out["command"], "cherrypick")
+        self.assertEqual(out["targets"], "release-2.0 release-2.1")
+
+    def test_cherrypick_unmerged_rejected(self):
+        self.write_event("/cherrypick release-2.0")
+        gh = FakeGitHub(pull={"merged_at": None, "base": {"ref": "main"}, "head": {"ref": "f"}})
+        self.assertEqual(self.run_prepare(gh), 0)
+        self.assertEqual(self.outputs(), {})
+        self.assertIn("not merged", gh.comments[0])
+
+    def test_unauthorized_silent(self):
+        self.write_event("/cherrypick release-2.0")
+        gh = FakeGitHub(permission="read", pull={"merged_at": "x", "base": {"ref": "main"}})
+        self.assertEqual(self.run_prepare(gh), 0)
+        self.assertEqual(self.outputs(), {})
+        self.assertEqual(gh.comments, [])
+
+    def test_task_without_llm_rejected(self):
+        self.write_event("@suanova-bot why?", is_pr=False)
+        gh = FakeGitHub()
+        self.assertEqual(self.run_prepare(gh), 0)
+        self.assertEqual(self.outputs(), {})
+        self.assertIn("LLM is not configured", gh.comments[0])
+
+    def test_mention_with_llm_outputs_instruction(self):
+        self.write_event("@suanova-bot explain this PR")
+        os.environ.update({"LLM_BASE_URL": "https://llm", "LLM_MODEL": "m", "LLM_API_KEY": "k"})
+        gh = FakeGitHub(pull={"base": {"ref": "release-1.0"}})
+        self.assertEqual(self.run_prepare(gh), 0)
+        out = self.outputs()
+        self.assertEqual(out["command"], "task")
+        self.assertEqual(out["trigger"], "mention")
+        self.assertEqual(out["base_branch"], "release-1.0")
+        self.assertEqual(base64.b64decode(out["instruction_b64"]).decode(), "explain this PR")
+
+    def test_issue_task_uses_default_branch(self):
+        self.write_event('/task "do the thing"', is_pr=False)
+        os.environ.update({"LLM_BASE_URL": "https://llm", "LLM_MODEL": "m", "LLM_API_KEY": "k"})
+        gh = FakeGitHub(repo={"default_branch": "trunk"})
+        self.assertEqual(self.run_prepare(gh), 0)
+        self.assertEqual(self.outputs()["base_branch"], "trunk")
+
+
+if __name__ == "__main__":
+    unittest.main()

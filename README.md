@@ -124,27 +124,50 @@ The Harbor `suanova` project must allow tag overwrites: a re-run of the same
 commit re-pushes its `sha-<7>` tag, and main (like the 2.0 line) keeps moving
 the rolling `latest` / `<version>-latest` artifacts on every push.
 
-### Cherry-picking to a release branch
+### Comment-driven agent and cherry-pick
 
-After a PR is merged into `main`, a maintainer can ask for the same change on
-another branch by commenting on the merged PR:
+Maintainers with write access can trigger repository automation from a PR or
+issue conversation comment (a comment on a review does not trigger the
+workflow):
 
 ```
 /cherrypick release-2.0
+/cherry-pick "release-2.0" "release-2.1"
+/task "finish the follow up described in the PR description"
+@suanova-bot why is CI failing?
 ```
 
-The `cherrypick` workflow checks that the commenter has write access, then
-cherry-picks the change with `-x` and opens a PR against each target branch
-(separate several targets with spaces on the same line). The command must be a
-conversation comment on the PR; a comment on a review does not trigger the
-workflow. A target must already exist and must not be `main`. The generated PR
-runs the normal checks and is merged by hand — nothing is merged automatically.
-Repeating the command does not open a duplicate PR, and a conflict is reported
-on the original PR with the conflicting files instead of opening a half-applied
-PR. A cherry-pick that
-adds a new file under `.github/workflows/` works with the bot's current App
-permissions; modifying an existing workflow file may still be rejected unless
-the App holds the Workflows permission.
+- `/cherrypick` and its `/cherry-pick` alias cherry-pick a merged `main` PR
+  onto existing target branches (quotes around branch names are accepted;
+  separate several targets with spaces). The cherry-pick keeps `-x` and opens
+  a draft PR against each target; nothing is merged automatically. Repeating
+  the command does not open a duplicate PR.
+- If a cherry-pick hits a conflict, the workflow replays it in a worktree and
+  runs the coding agent to resolve the conflict. The resolved cherry-pick is
+  pushed to the bot branch and opened as a draft PR with a warning comment;
+  when LLM configuration is missing or resolution fails, conflicting files are
+  reported on the source PR and nothing is pushed.
+- `/task "<instruction>"` and `@suanova-bot <instruction>` run the general
+  agent. It can reply in-thread for questions, ask for clarification, or make
+  code changes on a fresh branch and open a draft PR. It never pushes to
+  `main`, release branches, or the source PR branch, and never merges.
+  `@suanova-agent` is accepted as an alias mention.
+- Agent-driven changes are reviewed like normal PRs. The agent has no GitHub
+  token; the workflow performs all pushes and PR/comment writes after
+  validating the result, and refuses to push possible secrets or remaining
+  conflict markers.
+
+Configuration for the agent (repo variables and secrets; no default model):
+`AGENT_LLM_BASE_URL` (Anthropic-compatible endpoint), `AGENT_LLM_MODEL`,
+optional `AGENT_VERIFY_COMMAND`, and secret `AGENT_LLM_API_KEY`. In this repo
+the workflow falls back to `CUBEPILOT_LLM_ENDPOINT`, `CUBEPILOT_LLM_MODEL`, and
+`CUBEPILOT_LLM_APIKEY` when the `AGENT_LLM_*` values are not set. Without LLM
+configuration, conflict-free cherry-picks still work, `/task` is rejected with
+an explanatory reply, and cherry-pick conflicts fall back to reporting the
+conflicting files. A cherry-pick that adds a new file under
+`.github/workflows/` works with the bot's current App permissions; modifying an
+existing workflow file may still be rejected unless the App holds the
+Workflows permission.
 
 ## Run
 
