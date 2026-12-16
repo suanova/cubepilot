@@ -179,7 +179,7 @@ def in_progress_operation(wt: str) -> str | None:
 
 
 def has_text_conflict_markers(wt: str, files: list[str]) -> bool:
-    marker = re.compile(r"^(<{7}|={7}|>{7})(\s|$)")
+    marker = re.compile(r"^(<{7}|\|{7}|>{7})(\s|$)")
     for path in files:
         full = os.path.join(wt, path)
         if not os.path.isfile(full):
@@ -195,7 +195,7 @@ def has_text_conflict_markers(wt: str, files: list[str]) -> bool:
 
 
 def staged_file_has_conflict_markers(wt: str, files: list[str]) -> bool:
-    marker = re.compile(r"^(<{7}|={7}|>{7})(\s|$)")
+    marker = re.compile(r"^(<{7}|\|{7}|>{7})(\s|$)")
     for path in files:
         full = os.path.join(wt, path)
         if not os.path.isfile(full):
@@ -211,7 +211,7 @@ def staged_file_has_conflict_markers(wt: str, files: list[str]) -> bool:
 
 
 def diff_has_conflict_markers(wt: str, base_ref: str) -> list[str]:
-    marker = re.compile(r"^(<{7}|={7}|>{7})(\s|$)")
+    marker = re.compile(r"^(<{7}|\|{7}|>{7})(\s|$)")
     proc = git(wt, "diff", "--unified=0", f"{base_ref}...HEAD")
     bad = []
     for line in proc.stdout.splitlines():
@@ -320,6 +320,12 @@ def untracked_or_modified(wt: str) -> list[str]:
     return [line for line in proc.stdout.splitlines() if line.strip()]
 
 
+def has_tracked_changes(wt: str) -> bool:
+    unstaged = git(wt, "diff", "--quiet", check=False).returncode != 0
+    staged = git(wt, "diff", "--cached", "--quiet", check=False).returncode != 0
+    return unstaged or staged
+
+
 def stage_all_and_commit(wt: str, message: str) -> bool:
     proc = git(wt, "status", "--porcelain")
     if not proc.stdout.strip():
@@ -347,6 +353,8 @@ def cherry_pick(wt: str, shas: list[str]) -> tuple[bool, bool]:
 
     Returns (conflict, skipped_all). Stops at the first conflict.
     """
+    applied = 0
+    skipped = 0
     for sha in shas:
         proc = git(
             wt,
@@ -358,6 +366,7 @@ def cherry_pick(wt: str, shas: list[str]) -> tuple[bool, bool]:
             check=False,
         )
         if proc.returncode == 0:
+            applied += 1
             continue
         conflicting = unmerged_files(wt)
         if conflicting:
@@ -372,12 +381,14 @@ def cherry_pick(wt: str, shas: list[str]) -> tuple[bool, bool]:
                 env=identity_env(),
                 check=False,
             )
-            if skip.returncode != 0:
+            if skip.returncode == 0:
+                skipped += 1
+            else:
                 git(wt, "cherry-pick", "--abort", check=False)
+                break
         else:
-            # Nothing was applied and no operation is in progress.
-            continue
-    return False, True
+            skipped += 1
+    return False, applied == 0 and skipped > 0
 
 
 def continue_cherry_pick(wt: str) -> None:

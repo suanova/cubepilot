@@ -146,8 +146,26 @@ def _attempt(
             summaries.append(result.get("summary", ""))
             if staged_file_has_conflict_markers(wt, conflicting):
                 return False, "conflict markers remain after agent resolution", "", "", []
-            # Stage only tracked/resolved paths; leave untracked agent scratch files out.
+            # Stage tracked resolutions plus new files the agent explicitly listed.
             git(wt, "add", "-u")
+            for rel in result.get("resolved_files") or []:
+                rel = str(rel).strip()
+                if not rel:
+                    continue
+                norm = os.path.normpath(rel)
+                if os.path.isabs(rel) or norm.startswith(".."):
+                    continue
+                if os.path.exists(os.path.join(wt, norm)):
+                    git(wt, "add", "--", norm)
+            untracked = git(wt, "ls-files", "--others", "--exclude-standard").stdout.splitlines()
+            if untracked:
+                return (
+                    False,
+                    "agent left untracked files not part of the resolution: "
+                    + ", ".join(untracked[:20])
+                    + " (list intended new files in resolved_files or remove scratch files)",
+                    "", "", [],
+                )
             if has_unmerged_entries(wt):
                 return False, "unmerged index entries remain after agent resolution", "", "", []
             staged_empty = git(wt, "diff", "--cached", "--quiet", check=False).returncode == 0
@@ -382,7 +400,10 @@ def main() -> int:
                 comment = f"Cherry-pick to `{target}` opened draft PR: {pr_html}\n\nSummary: {summary}"
             if run_url_value:
                 comment += f"\nRun: {run_url_value}"
-            api.post_comment(pr_number, comment)
+            try:
+                api.post_comment(pr_number, comment)
+            except Exception as exc:  # noqa: BLE001
+                print(f"could not post success comment: {exc}", file=sys.stderr)
         except Exception as exc:  # noqa: BLE001
             print(f"failed to open PR for {target}: {exc}", file=sys.stderr)
             try:

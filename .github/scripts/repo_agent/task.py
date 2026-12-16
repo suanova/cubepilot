@@ -196,8 +196,8 @@ def main() -> int:
                 raise TaskError(f"target branch '{target}' does not exist")
             if not commits_to_pick:
                 raise TaskError("could not determine commits to cherry-pick for this PR")
-            if untracked_or_modified(wt):
-                raise TaskError("agent left uncommitted changes during a cherry-pick task")
+            if has_tracked_changes(wt):
+                raise TaskError("agent left uncommitted tracked changes during a cherry-pick task")
             target_ref = f"refs/remotes/origin/{target}"
             if not is_ancestor(wt, target_ref, "HEAD"):
                 raise TaskError("agent's commits are not based on the target branch")
@@ -208,6 +208,21 @@ def main() -> int:
             ]
             if missing:
                 raise TaskError("cherry-pick commits are missing from the generated branch: " + ", ".join(missing))
+            added_commits = rev_list(wt, f"{target_ref}..HEAD")
+            if not added_commits:
+                raise TaskError("agent produced no cherry-pick commits")
+            if len(added_commits) > len(commits_to_pick):
+                raise TaskError("generated branch contains extra commits beyond the cherry-picks")
+            if git(wt, "rev-list", "--merges", f"{target_ref}..HEAD").stdout.strip():
+                raise TaskError("generated branch contains merge commits")
+            first_line = git(wt, "rev-list", "--reverse", "--parents", f"{target_ref}..HEAD").stdout.splitlines()[0]
+            first_parts = first_line.split()
+            target_sha = git(wt, "rev-parse", target_ref).stdout.strip()
+            if len(first_parts) < 2 or first_parts[1] != target_sha:
+                raise TaskError("agent's commits are not directly based on the target branch")
+            for commit_sha in added_commits:
+                if "cherry picked from commit " not in commit_message(wt, commit_sha):
+                    raise TaskError("generated branch contains non-cherry-pick commits")
             add_assisted_by_to_range(wt, target_ref)
             branch = f"cherrypick-{number}-to-{target}"
             pr_base = target
@@ -217,6 +232,22 @@ def main() -> int:
         else:
             if not is_ancestor(wt, base_ref, "HEAD"):
                 raise TaskError("agent's commits are not based on the base branch")
+            ahead_commits = rev_list(wt, f"{base_ref}..HEAD")
+            if ahead_commits:
+                base_sha = git(wt, "rev-parse", base_ref).stdout.strip()
+                first_line = git(wt, "rev-list", "--reverse", "--parents", f"{base_ref}..HEAD").stdout.splitlines()[0]
+                first_parts = first_line.split()
+                if len(first_parts) < 2 or first_parts[1] != base_sha:
+                    raise TaskError("agent's commits are not directly based on the base branch")
+                if git(wt, "rev-list", "--merges", f"{base_ref}..HEAD").stdout.strip():
+                    raise TaskError("generated branch contains merge commits")
+                authors = [
+                    line.strip()
+                    for line in git(wt, "log", "--format=%ae%n%ce", f"{base_ref}..HEAD").stdout.splitlines()
+                    if line.strip()
+                ]
+                if any(author != BOT_EMAIL for author in authors):
+                    raise TaskError("generated commits are not authored by the agent")
             if pr:
                 base_for_diff = base_ref
                 pr_base = base_branch

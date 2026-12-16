@@ -49,12 +49,18 @@ class ValidationTests(GitTestBase):
         self.assertTrue(gitutil.scan_secrets('+api_key = "' + "a" * 30 + '"'))
         self.assertFalse(gitutil.scan_secrets("+normal code line\n+return value"))
         self.assertFalse(gitutil.scan_secrets('-token = ghp_1234567890abcdefghijklmnopqrstuvwxyz'))
+        self.assertTrue(gitutil.scan_secrets('+++token = "sk-123456789012345678901234"'))
 
     def test_diff_has_conflict_markers(self):
         self.write("file.txt", "line1\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> abc\nline3\n")
         sha = self.commit("conflict markers")
         bad = gitutil.diff_has_conflict_markers(self.repo, f"{sha}~1")
         self.assertTrue(bad)
+
+    def test_markdown_underline_is_not_conflict(self):
+        self.write("doc.md", "Heading\n=======\n")
+        sha = self.commit("docs")
+        self.assertEqual(gitutil.diff_has_conflict_markers(self.repo, f"{sha}~1"), [])
 
     def test_changed_files(self):
         self.write("file.txt", "changed\n")
@@ -88,6 +94,17 @@ class CherryPickTests(GitTestBase):
             message = gitutil.commit_message(wt, "HEAD")
             self.assertIn(f"(cherry picked from commit {source_sha})", message)
             self.assertIn("Assisted-by: Claude Code", message)
+        finally:
+            gitutil.worktree_remove(self.repo, wt)
+
+    def test_clean_cherry_pick_is_not_skipped(self):
+        self.write("file.txt", "line1\nnew\nline3\n")
+        source_sha = self.commit("source change")
+        wt = gitutil.worktree_add(self.repo, f"{source_sha}~1")
+        try:
+            conflict, skipped = gitutil.cherry_pick(wt, [source_sha])
+            self.assertFalse(conflict)
+            self.assertFalse(skipped)
         finally:
             gitutil.worktree_remove(self.repo, wt)
 

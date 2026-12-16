@@ -1,14 +1,6 @@
-# Comment-driven repo agent:
-#
-#   /cherrypick release-2.0            (or /cherry-pick, quotes allowed)
-#   @suanova-bot <instruction>         ask a question or dispatch a task
-#
-# The comment must be a PR or issue conversation comment by someone with write
-# access. Cherry-picks keep -x and open PRs for human review (conflict-resolved
-# cherry-picks and agent tasks are drafts); nothing is merged automatically. Conflicts are auto-resolved by a headless agent when
-# LLM config is present, otherwise reported on the source PR. The
-# @suanova-bot mention runs the general agent: it may reply in-thread for
-# questions or open a draft PR for code work.
+# Comment-driven repo agent: /cherrypick | /cherry-pick <branch>..., @suanova-bot <instruction>.
+# Write-access commenters only; cherry-picks keep -x, agent PRs are drafts, nothing auto-merges.
+# Conflicts are auto-resolved by the agent when LLM config exists; otherwise reported on the source PR.
 
 name: repo-agent
 
@@ -57,9 +49,9 @@ jobs:
         id: validate
         env:
           GH_TOKEN: ${{ github.token }}
-          LLM_BASE_URL: ${{ vars.AGENT_LLM_BASE_URL || vars.CUBEPILOT_LLM_ENDPOINT }}
-          LLM_MODEL: ${{ vars.AGENT_LLM_MODEL || vars.CUBEPILOT_LLM_MODEL }}
-          LLM_API_KEY: ${{ secrets.AGENT_LLM_API_KEY || secrets.CUBEPILOT_LLM_APIKEY }}
+          LLM_BASE_URL: ${{ vars.AGENT_LLM_BASE_URL }}
+          LLM_MODEL: ${{ vars.AGENT_LLM_MODEL }}
+          LLM_API_KEY: ${{ secrets.AGENT_LLM_API_KEY }}
         run: python3 .github/scripts/repo_agent.py prepare
 
   cherrypick:
@@ -117,13 +109,19 @@ jobs:
           git config --global --unset-all 'http.https://github.com/.extraheader' || true
 
       - name: Set up Node for Claude Code CLI
-        if: steps.backport.outputs.was_successful == 'false'
+        if: >
+          steps.backport.outputs.was_successful == 'false' &&
+          vars.AGENT_LLM_BASE_URL != '' && vars.AGENT_LLM_MODEL != ''
+        continue-on-error: true
         uses: actions/setup-node@v7
         with:
           node-version: '24'
 
       - name: Install Claude Code CLI
-        if: steps.backport.outputs.was_successful == 'false'
+        if: >
+          steps.backport.outputs.was_successful == 'false' &&
+          vars.AGENT_LLM_BASE_URL != '' && vars.AGENT_LLM_MODEL != ''
+        continue-on-error: true
         run: |
           set -euo pipefail
           npm install --prefix "$RUNNER_TEMP/claude-cli" --no-audit --no-fund @anthropic-ai/claude-code@2.1.348
@@ -136,9 +134,9 @@ jobs:
           PR_NUMBER: ${{ github.event.issue.number }}
           TARGETS: ${{ steps.backport.outputs.was_successful_by_target }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          LLM_BASE_URL: ${{ vars.AGENT_LLM_BASE_URL || vars.CUBEPILOT_LLM_ENDPOINT }}
-          LLM_MODEL: ${{ vars.AGENT_LLM_MODEL || vars.CUBEPILOT_LLM_MODEL }}
-          LLM_API_KEY: ${{ secrets.AGENT_LLM_API_KEY || secrets.CUBEPILOT_LLM_APIKEY }}
+          LLM_BASE_URL: ${{ vars.AGENT_LLM_BASE_URL }}
+          LLM_MODEL: ${{ vars.AGENT_LLM_MODEL }}
+          LLM_API_KEY: ${{ secrets.AGENT_LLM_API_KEY }}
           VERIFY_COMMAND: ${{ vars.AGENT_VERIFY_COMMAND }}
           CLAUDE_BIN: ${{ runner.temp }}/claude-cli/node_modules/.bin/claude
         run: python3 .github/scripts/repo_agent.py resolve
@@ -171,11 +169,13 @@ jobs:
           persist-credentials: false
 
       - name: Set up Node for Claude Code CLI
+        continue-on-error: true
         uses: actions/setup-node@v7
         with:
           node-version: '24'
 
       - name: Install Claude Code CLI
+        continue-on-error: true
         run: |
           set -euo pipefail
           npm install --prefix "$RUNNER_TEMP/claude-cli" --no-audit --no-fund @anthropic-ai/claude-code@2.1.348
@@ -188,9 +188,9 @@ jobs:
           TRIGGER: ${{ needs.prepare.outputs.trigger }}
           INSTRUCTION_B64: ${{ needs.prepare.outputs.instruction_b64 }}
           BASE_BRANCH: ${{ needs.prepare.outputs.base_branch }}
-          LLM_BASE_URL: ${{ vars.AGENT_LLM_BASE_URL || vars.CUBEPILOT_LLM_ENDPOINT }}
-          LLM_MODEL: ${{ vars.AGENT_LLM_MODEL || vars.CUBEPILOT_LLM_MODEL }}
-          LLM_API_KEY: ${{ secrets.AGENT_LLM_API_KEY || secrets.CUBEPILOT_LLM_APIKEY }}
+          LLM_BASE_URL: ${{ vars.AGENT_LLM_BASE_URL }}
+          LLM_MODEL: ${{ vars.AGENT_LLM_MODEL }}
+          LLM_API_KEY: ${{ secrets.AGENT_LLM_API_KEY }}
           VERIFY_COMMAND: ${{ vars.AGENT_VERIFY_COMMAND }}
           CLAUDE_BIN: ${{ runner.temp }}/claude-cli/node_modules/.bin/claude
         run: python3 .github/scripts/repo_agent.py task

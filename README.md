@@ -157,10 +157,8 @@ workflow):
   conflict markers.
 
 Configuration for the agent (repo variables and secrets; no default model):
-`AGENT_LLM_BASE_URL` (Anthropic-compatible endpoint), `AGENT_LLM_MODEL`,
-optional `AGENT_VERIFY_COMMAND`, and secret `AGENT_LLM_API_KEY`. In this repo
-the workflow falls back to `CUBEPILOT_LLM_ENDPOINT`, `CUBEPILOT_LLM_MODEL`, and
-`CUBEPILOT_LLM_APIKEY` when the `AGENT_LLM_*` values are not set. Without LLM
+`AGENT_LLM_BASE_URL` (must be an Anthropic-compatible endpoint), `AGENT_LLM_MODEL`,
+optional `AGENT_VERIFY_COMMAND`, and secret `AGENT_LLM_API_KEY`. Without LLM
 configuration, conflict-free cherry-picks still work, mentions are rejected
 with an explanatory reply, and cherry-pick conflicts fall back to reporting the
 conflicting files. A cherry-pick that adds a new file under
