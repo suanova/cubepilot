@@ -66,7 +66,11 @@ def main() -> int:
     try:
         command = parse_comment(body)
     except CommandError as exc:
-        prefix = "Cherry-pick skipped" if body.lstrip().startswith(CHERRYPICK_COMMANDS) else "Task skipped"
+        prefix = (
+            "Cherry-pick skipped"
+            if body.lstrip("\ufeff \t\r\n").startswith(CHERRYPICK_COMMANDS)
+            else "Task skipped"
+        )
         _reject(api, number, f"{prefix}: {exc}")
         return 0
     if command is None:

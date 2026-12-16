@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import os
 import random
+import re
 import string
 import sys
 
@@ -32,6 +33,7 @@ from .gitutil import (
     resolve_ref,
     rev_list,
     scan_secrets,
+    unauthorized_separator_files,
     validate_branch_name,
     worktree_add,
     worktree_remove,
@@ -77,6 +79,16 @@ def _stage_agent_changes(wt: str, result: dict) -> None:
     git(wt, "add", "-u", check=False)
     for path in sorted(declared):
         git(wt, "add", "--", path)
+    staged_new = [
+        line.strip()
+        for line in git(wt, "diff", "--cached", "--name-only", "--diff-filter=A").stdout.splitlines()
+        if line.strip()
+    ]
+    undeclared = [path for path in staged_new if path not in declared]
+    if undeclared:
+        raise TaskError(
+            "agent staged/committed new files not listed in resolved_files: " + ", ".join(undeclared[:20])
+        )
     untracked = [
         line.strip()
         for line in git(wt, "ls-files", "--others", "--exclude-standard").stdout.splitlines()
@@ -280,9 +292,22 @@ def main() -> int:
             target_sha = git(wt, "rev-parse", target_ref).stdout.strip()
             if len(first_parts) < 2 or first_parts[1] != target_sha:
                 raise TaskError("agent's commits are not directly based on the target branch")
+            referenced: list[str] = []
             for commit_sha in added_commits:
-                if "cherry picked from commit " not in commit_message(wt, commit_sha):
-                    raise TaskError("generated branch contains non-cherry-pick commits")
+                message = commit_message(wt, commit_sha)
+                matches = re.findall(r"cherry picked from commit ([0-9a-f]{7,40})", message)
+                if len(matches) != 1:
+                    raise TaskError("generated commit is not a single cherry-pick: " + commit_sha)
+                ref = matches[0]
+                matched = [
+                    sha for sha in commits_to_pick
+                    if sha == ref or sha.startswith(ref) or ref.startswith(sha)
+                ]
+                if not matched:
+                    raise TaskError("generated branch contains cherry-pick of unexpected commit: " + ref)
+                referenced.append(matched[0])
+            if len(referenced) != len(set(referenced)):
+                raise TaskError("generated branch contains duplicate cherry-pick commits")
             add_assisted_by_to_range(wt, target_ref)
             branch = f"cherrypick-{number}-to-{target}"
             pr_base = target
@@ -333,6 +358,10 @@ def main() -> int:
             raise TaskError("agent produced no committable diff")
         if diff_has_conflict_markers(wt, base_for_diff):
             raise TaskError("generated diff contains conflict markers")
+        if action == "cherrypick":
+            bad_sep = unauthorized_separator_files(wt, files, base_for_diff, commits_to_pick)
+            if bad_sep:
+                raise TaskError("generated diff contains conflict markers: " + ", ".join(bad_sep))
         diff_text = git(wt, "diff", "--unified=0", f"{base_for_diff}...HEAD").stdout
         hits = scan_secrets(diff_text)
         if hits:

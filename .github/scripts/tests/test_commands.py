@@ -30,6 +30,10 @@ class ParseCommentTests(unittest.TestCase):
         cmd = parse_comment("/cherrypick release-2.0\nignored lines")
         self.assertEqual(cmd.targets, ["release-2.0"])
 
+    def test_cherrypick_leading_whitespace(self):
+        cmd = parse_comment("  /cherrypick release-2.0")
+        self.assertEqual(cmd.targets, ["release-2.0"])
+
     def test_cherrypick_missing_target(self):
         with self.assertRaises(CommandError):
             parse_comment("/cherrypick")

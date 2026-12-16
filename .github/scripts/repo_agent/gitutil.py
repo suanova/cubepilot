@@ -222,6 +222,38 @@ def diff_has_conflict_markers(wt: str, base_ref: str) -> list[str]:
     return bad
 
 
+def _spec_separator_count(wt: str, spec: str) -> int:
+    proc = git(wt, "show", spec, check=False, binary=True)
+    if proc.returncode != 0:
+        return 0
+    text = proc.stdout.decode("utf-8", "ignore")
+    return sum(1 for line in text.splitlines() if line.rstrip("\r\n") == "=======")
+
+
+def unauthorized_separator_files(
+    wt: str, files: list[str], base_ref: str, incoming_refs: list[str]
+) -> list[str]:
+    bad = []
+    for path in files:
+        full = os.path.join(wt, path)
+        if not os.path.isfile(full):
+            continue
+        try:
+            with open(full, encoding="utf-8", errors="ignore") as fh:
+                work_count = sum(1 for line in fh if line.rstrip("\r\n") == "=======")
+        except OSError:
+            continue
+        if work_count == 0:
+            continue
+        incoming = max(
+            [_spec_separator_count(wt, f"{ref}:{path}") for ref in incoming_refs] or [0]
+        )
+        allowed = _spec_separator_count(wt, f"{base_ref}:{path}") + incoming
+        if work_count > allowed:
+            bad.append(path)
+    return bad
+
+
 def _is_diff_header(line: str) -> bool:
     return (
         line.startswith("+++ b/")

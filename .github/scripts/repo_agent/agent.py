@@ -118,6 +118,18 @@ def validate_result(result: dict) -> dict:
         raise AgentError(f"agent returned invalid status: {status!r}")
     if not isinstance(result.get("summary"), str):
         raise AgentError("agent result is missing a summary")
+    for key in ("answer", "clarification", "pr_title", "pr_body", "target_branch", "verification"):
+        value = result.get(key)
+        if value is not None and not isinstance(value, str):
+            raise AgentError(f"agent result field {key!r} must be a string")
+    action = result.get("action")
+    if action is not None and action not in ("task", "cherrypick"):
+        raise AgentError(f"agent returned invalid action: {action!r}")
+    resolved = result.get("resolved_files")
+    if resolved is not None and (
+        not isinstance(resolved, list) or not all(isinstance(path, str) for path in resolved)
+    ):
+        raise AgentError("agent result field 'resolved_files' must be a list of strings")
     return result
 
 

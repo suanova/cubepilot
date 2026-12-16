@@ -69,6 +69,10 @@ printf '{{"type":"result","is_error":false,"structured_output":{{"status":"succe
             validate_result({"status": "weird", "summary": "x"})
         with self.assertRaises(AgentError):
             validate_result({"status": "success"})
+        with self.assertRaises(AgentError):
+            validate_result({"status": "success", "summary": "x", "action": "cherry-pick"})
+        with self.assertRaises(AgentError):
+            validate_result({"status": "success", "summary": "x", "resolved_files": "a.go"})
 
 
 if __name__ == "__main__":

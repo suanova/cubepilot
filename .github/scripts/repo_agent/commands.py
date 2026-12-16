@@ -75,10 +75,11 @@ def parse_comment(body: str) -> Command | None:
 
     first_line, _, _ = text.partition("\n")
     first_line = first_line.rstrip("\r")
-    token = _first_token(first_line)
+    command_line = first_line.lstrip()
+    token = _first_token(command_line)
 
     if token in CHERRYPICK_COMMANDS:
-        rest_line = first_line[len(token) :]
+        rest_line = command_line[len(token) :]
         try:
             parts = shlex.split(rest_line, posix=True)
         except ValueError as exc:
@@ -109,7 +110,7 @@ def parse_comment(body: str) -> Command | None:
             return Command(kind="task", trigger="mention", instruction=instruction)
 
     # A malformed command that still matched the workflow trigger prefix.
-    if first_line.startswith(CHERRYPICK_COMMANDS) or first_line.startswith(MENTIONS):
+    if command_line.startswith(CHERRYPICK_COMMANDS) or first_line.startswith(MENTIONS):
         raise CommandError(
             "expected '/cherrypick <target-branch>...', '/cherry-pick <target-branch>...', "
             "or '@suanova-bot <instruction>'"

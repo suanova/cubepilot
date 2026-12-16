@@ -86,10 +86,11 @@ def _separator_count(lines) -> int:
 
 
 def _show_separator_count(wt: str, spec: str) -> int:
-    proc = git(wt, "show", spec, check=False)
+    proc = git(wt, "show", spec, check=False, binary=True)
     if proc.returncode != 0:
         return 0
-    return _separator_count(proc.stdout.splitlines())
+    text = proc.stdout.decode("utf-8", "ignore")
+    return _separator_count(text.splitlines())
 
 
 def _has_unauthorized_separator(wt: str, path: str, incoming_sha: str) -> bool:
@@ -191,6 +192,12 @@ def _attempt(
                 _has_unauthorized_separator(wt, path, sha) for path in conflicting
             ):
                 return False, "conflict markers remain after agent resolution", "", "", []
+            edited_tracked = [
+                line.strip()
+                for line in git(wt, "diff", "--name-only").stdout.splitlines()
+                if line.strip()
+            ]
+            resolved_files.update(edited_tracked)
             # Stage tracked resolutions plus new files the agent explicitly listed.
             declared: set[str] = set()
             for rel in result.get("resolved_files") or []:
