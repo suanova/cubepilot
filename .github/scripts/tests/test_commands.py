@@ -84,6 +84,11 @@ class ParseCommentTests(unittest.TestCase):
         cmd = parse_comment("@suanova-bot: fix the test")
         self.assertEqual(cmd.instruction, "fix the test")
 
+    def test_mention_with_leading_whitespace(self):
+        cmd = parse_comment("  @suanova-bot explain this PR")
+        self.assertEqual(cmd.trigger, "mention")
+        self.assertEqual(cmd.instruction, "explain this PR")
+
     def test_agent_alias_is_not_supported(self):
         self.assertIsNone(parse_comment("@suanova-agent explain this PR"))
 

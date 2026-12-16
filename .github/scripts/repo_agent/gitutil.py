@@ -237,21 +237,12 @@ def _spec_separator_count(wt: str, spec: str) -> int:
     return sum(1 for line in text.splitlines() if line.rstrip("\r\n") == "=======")
 
 
-def _commit_added_separator_count(wt: str, sha: str, path: str) -> int:
-    proc = git(
-        wt,
-        "diff",
-        "--unified=0",
-        f"{sha}^..{sha}",
-        "--",
-        path,
-        check=False,
-        binary=True,
-    )
-    if proc.returncode != 0:
-        return 0
-    text = proc.stdout.decode("utf-8", "ignore")
-    return sum(1 for line in text.splitlines() if line == "+=======")
+def allowed_separator_count(wt: str, base_ref: str, incoming_ref: str, path: str) -> int:
+    base_count = _spec_separator_count(wt, f"{base_ref}:{path}")
+    incoming_count = _spec_separator_count(wt, f"{incoming_ref}:{path}")
+    mb = git(wt, "merge-base", base_ref, incoming_ref, check=False)
+    anc = _spec_separator_count(wt, f"{mb.stdout.strip()}:{path}") if mb.returncode == 0 else 0
+    return anc + max(0, base_count - anc) + max(0, incoming_count - anc)
 
 
 def unauthorized_separator_files(
@@ -269,10 +260,9 @@ def unauthorized_separator_files(
             continue
         if work_count == 0:
             continue
-        added = 0
-        for ref in dict.fromkeys(incoming_refs):
-            added += _commit_added_separator_count(wt, ref, path)
-        allowed = _spec_separator_count(wt, f"{base_ref}:{path}") + added
+        allowed = max(
+            [allowed_separator_count(wt, base_ref, ref, path) for ref in incoming_refs] or [0]
+        )
         if work_count > allowed:
             bad.append(path)
     return bad

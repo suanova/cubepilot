@@ -69,7 +69,7 @@ def _first_token(first_line: str) -> str:
 
 def parse_comment(body: str) -> Command | None:
     """Return the parsed command, or None when the comment is not a command."""
-    text = body.lstrip("﻿")
+    text = body.lstrip(" \t\r\n\ufeff")
     if not text:
         return None
 

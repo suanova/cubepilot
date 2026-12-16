@@ -32,6 +32,8 @@ def run_verify_command(cwd: str, command: str, timeout: int = 900) -> tuple[bool
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
         )
         return proc.returncode == 0, tail(proc.stdout, 4000)

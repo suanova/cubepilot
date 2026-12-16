@@ -218,6 +218,10 @@ class ResolveParseTests(unittest.TestCase):
         raw = "branch=weird=false\nother=true"
         self.assertEqual(failed_targets(raw), ["branch=weird"])
 
+    def test_failed_targets_success_branch_containing_false(self):
+        raw = "foo=false=true\nbar=false=false"
+        self.assertEqual(failed_targets(raw), ["bar=false"])
+
 
 if __name__ == "__main__":
     unittest.main()

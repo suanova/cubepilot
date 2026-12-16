@@ -81,7 +81,9 @@ def _stage_agent_changes(wt: str, result: dict) -> None:
         git(wt, "add", "--", path)
     staged_new = [
         line.strip()
-        for line in git(wt, "diff", "--cached", "--name-only", "--diff-filter=A").stdout.splitlines()
+        for line in git(
+            wt, "diff", "--cached", "--name-only", "--no-renames", "--diff-filter=A"
+        ).stdout.splitlines()
         if line.strip()
     ]
     undeclared = [path for path in staged_new if path not in declared]
@@ -296,13 +298,16 @@ def main() -> int:
             for commit_sha in added_commits:
                 message = commit_message(wt, commit_sha)
                 matches = re.findall(r"\(cherry picked from commit ([0-9a-f]{7,40})\)", message)
+                if not matches:
+                    raise TaskError("generated branch contains non-cherry-pick commit: " + commit_sha)
+                ref = matches[-1]
                 matched = [
-                    sha for ref in matches for sha in commits_to_pick
+                    sha for sha in commits_to_pick
                     if sha == ref or sha.startswith(ref) or ref.startswith(sha)
                 ]
                 if not matched:
-                    raise TaskError("generated branch contains non-cherry-pick commit: " + commit_sha)
-                referenced.extend(matched)
+                    raise TaskError("generated branch contains cherry-pick of unexpected commit: " + ref)
+                referenced.append(matched[0])
             if len(referenced) != len(set(referenced)):
                 raise TaskError("generated branch contains duplicate cherry-pick commits")
             add_assisted_by_to_range(wt, target_ref)
@@ -345,8 +350,9 @@ def main() -> int:
             body_text = redact_secrets(pr_body).strip()
             if "assisted-by: claude code" not in body_text.lower():
                 body_text = f"{body_text}\n\nAssisted-by: Claude Code".strip()
-            if not any(line.startswith("Signed-off-by:") for line in body_text.splitlines()):
-                body_text = f"{body_text}\n\nSigned-off-by: {BOT_NAME} <{BOT_EMAIL}>".strip()
+            bot_signoff = f"Signed-off-by: {BOT_NAME} <{BOT_EMAIL}>"
+            if bot_signoff not in [line.strip() for line in body_text.splitlines()]:
+                body_text = f"{body_text}\n\n{bot_signoff}".strip()
             commit_msg = f"{redact_secrets(pr_title)}\n\n{body_text}"
             git(wt, *identity_args(), "commit", "--no-verify", "-m", commit_msg)
 

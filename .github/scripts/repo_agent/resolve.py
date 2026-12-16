@@ -9,8 +9,8 @@ import sys
 from .agent import AgentError, run_agent
 from .github_api import GitHub, GitHubError
 from .gitutil import (
-    _commit_added_separator_count,
     abort_cherry_pick,
+    allowed_separator_count,
     amend_with_assisted_by,
     branch_exists_remote,
     changed_files,
@@ -43,8 +43,11 @@ from .util import pr_link, run_url, run_verify_command, tail
 
 def failed_targets(raw: str) -> list[str]:
     targets = []
-    for match in re.finditer(r"(\S+)=false", raw or ""):
-        target = match.group(1)
+    for line in (raw or "").splitlines():
+        stripped = line.strip()
+        if not stripped.endswith("=false"):
+            continue
+        target = stripped[: -len("=false")]
         if target and target not in targets:
             targets.append(target)
     return targets
@@ -109,12 +112,13 @@ def _has_unauthorized_separator(wt: str, path: str, incoming_sha: str) -> bool:
     s1 = _show_separator_count(wt, f":1:{path}")
     s2 = _show_separator_count(wt, f":2:{path}")
     s3 = _show_separator_count(wt, f":3:{path}")
-    allowed_stage = s2 + max(0, s3 - s1)
-    allowed_head = (
-        _show_separator_count(wt, f"HEAD:{path}")
-        + _commit_added_separator_count(wt, incoming_sha, path)
-    )
-    return work_count > max(allowed_stage, allowed_head)
+    stage2_proc = git(wt, "show", f":2:{path}", check=False, binary=True)
+    stage3_proc = git(wt, "show", f":3:{path}", check=False, binary=True)
+    if stage2_proc.returncode != 0 and stage3_proc.returncode != 0:
+        allowed = allowed_separator_count(wt, "HEAD", incoming_sha, path)
+    else:
+        allowed = s1 + max(0, s2 - s1) + max(0, s3 - s1)
+    return work_count > allowed
 
 
 def _attempt(
@@ -159,9 +163,16 @@ def _attempt(
                 return False, "auto-resolution is not configured (AGENT_LLM_BASE_URL / AGENT_LLM_MODEL / AGENT_LLM_API_KEY)", "", "", []
             if not has_text_conflict_markers(wt, conflicting):
                 return False, "conflict has no text markers (binary or modify/delete); resolve manually", "", "", []
+            pre_staged_all = {
+                line.strip()
+                for line in git(wt, "diff", "--cached", "--name-only").stdout.splitlines()
+                if line.strip()
+            }
             pre_staged_new = {
                 line.strip()
-                for line in git(wt, "diff", "--cached", "--name-only", "--diff-filter=A").stdout.splitlines()
+                for line in git(
+                    wt, "diff", "--cached", "--name-only", "--no-renames", "--diff-filter=A"
+                ).stdout.splitlines()
                 if line.strip()
             }
             subjects = {}
@@ -198,12 +209,17 @@ def _attempt(
                 _has_unauthorized_separator(wt, path, sha) for path in conflicting
             ):
                 return False, "conflict markers remain after agent resolution", "", "", []
-            edited_tracked = [
+            unstaged_edited = {
                 line.strip()
-                for line in git(wt, "diff", "--name-only", "HEAD").stdout.splitlines()
+                for line in git(wt, "diff", "--name-only").stdout.splitlines()
                 if line.strip()
-            ]
-            resolved_files.update(edited_tracked)
+            }
+            staged_after = {
+                line.strip()
+                for line in git(wt, "diff", "--cached", "--name-only").stdout.splitlines()
+                if line.strip()
+            }
+            resolved_files.update(unstaged_edited | (staged_after - pre_staged_all) | set(conflicting))
             # Stage tracked resolutions plus new files the agent explicitly listed.
             declared: set[str] = set()
             for rel in result.get("resolved_files") or []:
@@ -220,7 +236,9 @@ def _attempt(
                     declared.add(norm)
             staged_new = [
                 line.strip()
-                for line in git(wt, "diff", "--cached", "--name-only", "--diff-filter=A").stdout.splitlines()
+                for line in git(
+                    wt, "diff", "--cached", "--name-only", "--no-renames", "--diff-filter=A"
+                ).stdout.splitlines()
                 if line.strip()
             ]
             undeclared_staged = [
@@ -329,6 +347,8 @@ def _try_attempt(
             "agent ",
             "verification command failed",
             "conflict markers remain",
+            "conflict separators remain",
+            "resolved_files must list files",
             "unmerged index entries remain",
             "git cherry-pick --continue failed",
             "unexpected error",
