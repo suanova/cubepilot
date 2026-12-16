@@ -14,6 +14,7 @@ from .gitutil import (
     branch_exists_remote,
     changed_files,
     cherry_pick_refs_in_commits,
+    delete_remote_branch,
     diff_has_conflict_markers,
     fetch_refs,
     git,
@@ -117,7 +118,7 @@ def main() -> int:
             print(f"could not post comment: {exc}", file=sys.stderr)
 
     try:
-        issue = api.get_issue(number)
+        issue = comment_api.get_issue(number)
         is_pr = "pull_request" in issue
         pr = api.get_pull(number) if is_pr else None
         fetch_refs(workspace, repo, token, number if is_pr else None)
@@ -208,10 +209,12 @@ def main() -> int:
                 raise TaskError("cherry-pick commits are missing from the generated branch: " + ", ".join(missing))
             branch = f"cherrypick-{number}-to-{target}"
             pr_base = target
-            pr_title = f"[cherrypick {target}] {pr.get('title') or f'PR #{number}'}"
+            pr_title = f"[cherrypick {target}] {pr.get('title') or f'PR #{number}'}"[:256]
             pr_body = result.get("pr_body") or result.get("summary") or ""
             base_for_diff = target_ref
         else:
+            if not is_ancestor(wt, base_ref, "HEAD"):
+                raise TaskError("agent's commits are not based on the base branch")
             if pr:
                 base_for_diff = base_ref
                 pr_base = base_branch
@@ -316,7 +319,17 @@ def main() -> int:
         if run_url_value:
             body_lines.append(f"\nRun: {run_url_value}")
         body_lines.append("\nAssisted-by: Claude Code")
-        created = api.create_pull(head=branch, base=pr_base, title=pr_title, body=_clip("\n".join(body_lines), 60000), draft=True)
+        try:
+            created = api.create_pull(
+                head=branch,
+                base=pr_base,
+                title=pr_title,
+                body=_clip("\n".join(body_lines), 60000),
+                draft=True,
+            )
+        except Exception:
+            delete_remote_branch(wt, repo, token, branch)
+            raise
         html = created.get("html_url") or pr_link(repo, created.get("number", 0))
         comment(
             f"Opened draft PR: {html}\n\nSummary: {result.get('summary', '')}"

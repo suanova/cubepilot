@@ -15,6 +15,7 @@ from .gitutil import (
     changed_files,
     cherry_pick_refs_in_commits,
     commit_subject,
+    delete_remote_branch,
     diff_has_conflict_markers,
     fetch_refs,
     git,
@@ -27,6 +28,7 @@ from .gitutil import (
     push_branch,
     resolve_ref,
     rev_list,
+    scan_secrets,
     staged_file_has_conflict_markers,
     unmerged_files,
     worktree_add,
@@ -93,6 +95,7 @@ def _attempt(
     resolved_files: set[str] = set()
     summaries: list[str] = []
     encountered_conflict = False
+    skipped_shas: set[str] = set()
     try:
         for sha in shas:
             proc = git(wt, *identity_args(), "cherry-pick", "-x", sha, check=False)
@@ -102,7 +105,9 @@ def _attempt(
             if not conflicting:
                 if in_progress_operation(wt):
                     _skip_or_abort(wt)
-                continue
+                    skipped_shas.add(sha)
+                    continue
+                return False, f"git cherry-pick failed for {sha}: {tail(proc.stderr, 500)}", "", "", []
             encountered_conflict = True
             resolved_files.update(conflicting)
             if not (llm.get("base_url") and llm.get("model") and llm.get("api_key")):
@@ -131,7 +136,7 @@ def _attempt(
                     llm["model"],
                     llm["base_url"],
                     llm["api_key"],
-                    timeout=900,
+                    timeout=600,
                 )
             except AgentError as exc:
                 return False, f"agent failed: {exc}", "", "", []
@@ -153,6 +158,11 @@ def _attempt(
                 env={"GIT_EDITOR": "true"},
             )
             if cont.returncode != 0:
+                if not has_unmerged_entries(wt):
+                    skip = git(wt, *identity_args(), "cherry-pick", "--skip", check=False)
+                    if skip.returncode == 0:
+                        skipped_shas.add(sha)
+                        continue
                 return False, f"git cherry-pick --continue failed: {tail(cont.stderr, 500)}", "", "", []
             amend_with_assisted_by(wt)
 
@@ -161,6 +171,14 @@ def _attempt(
             return False, "target branch is not an ancestor of the generated commits", "", "", []
         if not rev_list(wt, f"{base}..HEAD"):
             return False, "nothing to cherry-pick (target may already contain the change)", "", "", []
+        refs = cherry_pick_refs_in_commits(wt, base)
+        missing = [
+            sha for sha in shas
+            if sha not in skipped_shas
+            and not any(ref == sha or sha.startswith(ref) or ref.startswith(sha) for ref in refs)
+        ]
+        if missing:
+            return False, "cherry-pick commits are missing from the generated branch: " + ", ".join(missing), "", "", []
         files = changed_files(wt, base)
         if staged_file_has_conflict_markers(wt, files):
             return False, "conflict markers remain in the generated changes", "", "", []
@@ -168,8 +186,11 @@ def _attempt(
             return False, "conflict markers remain in the diff", "", "", []
         if git(wt, "diff", "--check", f"{base}...HEAD", check=False).returncode != 0:
             return False, "git diff --check failed", "", "", []
+        diff_text = git(wt, "diff", "--unified=0", f"{base}...HEAD").stdout
+        if scan_secrets(diff_text):
+            return False, "possible secret detected in generated changes; refusing to push", "", "", []
         if verify_command:
-            ok, output = run_verify_command(wt, verify_command)
+            ok, output = run_verify_command(wt, verify_command, timeout=600)
             if not ok:
                 return False, f"verification command failed:\n{tail(output, 1500)}", "", "", []
         summary = "; ".join(filter(None, summaries)) or "cherry-pick applied cleanly"
@@ -203,6 +224,16 @@ def _try_attempt(
         if last[0]:
             return last
         print(f"attempt {attempt} to {target} failed: {last[1]}")
+        retryable = last[1].startswith((
+            "agent ",
+            "verification command failed",
+            "conflict markers remain",
+            "unmerged index entries remain",
+            "git cherry-pick --continue failed",
+            "unexpected error",
+        ))
+        if not retryable:
+            return last
         feedback = last[1]
     return last
 
@@ -232,7 +263,7 @@ def main() -> int:
 
     api = GitHub(token, repo)
     try:
-        fetch_refs(workspace, repo, token)
+        fetch_refs(workspace, repo, token, pr_number)
         shas = shas_from_action_comment(api, pr_number, run_url_value)
         pr = api.get_pull(pr_number)
         pr_title = pr.get("title") or f"PR #{pr_number}"
@@ -255,9 +286,13 @@ def main() -> int:
                 try:
                     for sha in shas:
                         proc = git(tmp, *identity_args(), "cherry-pick", "-x", sha, check=False)
-                        if proc.returncode != 0:
-                            files = unmerged_files(tmp)
+                        if proc.returncode == 0:
+                            continue
+                        files = unmerged_files(tmp)
+                        if files:
                             break
+                        if in_progress_operation(tmp):
+                            _skip_or_abort(tmp)
                 finally:
                     worktree_remove(workspace, tmp)
             except Exception:  # noqa: BLE001
@@ -324,13 +359,17 @@ def main() -> int:
                 body_lines.append(f"- Run: {run_url_value}")
             body_lines.append("")
             body_lines.append("Assisted-by: Claude Code")
-            created = api.create_pull(
-                head=branch,
-                base=target,
-                title=f"[cherrypick {target}] {pr_title}",
-                body="\n".join(body_lines),
-                draft=True,
-            )
+            try:
+                created = api.create_pull(
+                    head=branch,
+                    base=target,
+                    title=f"[cherrypick {target}] {pr_title}"[:256],
+                    body="\n".join(body_lines),
+                    draft=True,
+                )
+            except Exception:
+                delete_remote_branch(wt, repo, token, branch)
+                raise
             pr_html = created.get("html_url") or pr_link(repo, created.get("number", 0))
             if state == "resolved":
                 comment = (

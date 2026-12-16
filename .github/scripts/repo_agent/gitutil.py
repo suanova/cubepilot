@@ -222,11 +222,26 @@ def diff_has_conflict_markers(wt: str, base_ref: str) -> list[str]:
 
 
 def scan_secrets(diff_text: str) -> list[str]:
+    added = "\n".join(
+        line[1:] for line in diff_text.splitlines()
+        if line.startswith("+") and not line.startswith("+++")
+    )
     hits = []
     for pattern in SECRET_PATTERNS:
-        if pattern.search(diff_text):
+        if pattern.search(added):
             hits.append(pattern.pattern)
     return hits
+
+
+def delete_remote_branch(wt: str, repo: str, token: str, branch: str) -> None:
+    git(
+        wt,
+        "push",
+        repo_url(repo),
+        f":refs/heads/{branch}",
+        env=auth_env(token, repo),
+        check=False,
+    )
 
 
 def changed_files(wt: str, base_ref: str) -> list[str]:
@@ -380,10 +395,17 @@ def pr_commits_for_cherrypick(api, workspace: str, pr: dict) -> list[str]:
             return [merge_sha]
 
     commits = []
+    missing = []
     for item in api.list_pull_commits(pr_number):
         sha = item.get("sha")
-        if sha and resolve_ref(workspace, f"{sha}^{{commit}}"):
+        if not sha:
+            continue
+        if resolve_ref(workspace, f"{sha}^{{commit}}"):
             commits.append(sha)
+        else:
+            missing.append(sha)
+    if missing:
+        raise GitError("PR commits are not available locally: " + ", ".join(missing))
     if commits:
         return commits
     raise GitError("could not determine commits to cherry-pick for this PR")

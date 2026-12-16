@@ -48,6 +48,7 @@ class ValidationTests(GitTestBase):
         self.assertTrue(gitutil.scan_secrets("+-----BEGIN RSA PRIVATE KEY-----"))
         self.assertTrue(gitutil.scan_secrets('+api_key = "' + "a" * 30 + '"'))
         self.assertFalse(gitutil.scan_secrets("+normal code line\n+return value"))
+        self.assertFalse(gitutil.scan_secrets('-token = ghp_1234567890abcdefghijklmnopqrstuvwxyz'))
 
     def test_diff_has_conflict_markers(self):
         self.write("file.txt", "line1\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> abc\nline3\n")
