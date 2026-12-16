@@ -39,8 +39,7 @@ jobs:
       !endsWith(github.event.comment.user.login, '[bot]') &&
       (startsWith(github.event.comment.body, '/cherrypick') ||
        startsWith(github.event.comment.body, '/cherry-pick') ||
-       startsWith(github.event.comment.body, '@suanova-bot') ||
-       startsWith(github.event.comment.body, '@suanova-agent'))
+       startsWith(github.event.comment.body, '@suanova-bot'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:

@@ -150,8 +150,7 @@ workflow):
 - `@suanova-bot <instruction>` runs the general agent. It can reply in-thread
   for questions, ask for clarification, or make code changes on a fresh branch
   and open a draft PR. It never pushes to `main`, release branches, or the
-  source PR branch, and never merges. `@suanova-agent` is accepted as an alias
-  mention.
+  source PR branch, and never merges.
 - Agent-driven changes are reviewed like normal PRs. The agent has no GitHub
   token; the workflow performs all pushes and PR/comment writes after
   validating the result, and refuses to push possible secrets or remaining

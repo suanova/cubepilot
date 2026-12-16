@@ -80,9 +80,8 @@ class ParseCommentTests(unittest.TestCase):
         cmd = parse_comment("@suanova-bot: fix the test")
         self.assertEqual(cmd.instruction, "fix the test")
 
-    def test_agent_alias_mention(self):
-        cmd = parse_comment("@suanova-agent explain this PR")
-        self.assertEqual(cmd.trigger, "mention")
+    def test_agent_alias_is_not_supported(self):
+        self.assertIsNone(parse_comment("@suanova-agent explain this PR"))
 
     def test_task_command_is_not_a_trigger(self):
         self.assertIsNone(parse_comment('/task "do the thing"'))

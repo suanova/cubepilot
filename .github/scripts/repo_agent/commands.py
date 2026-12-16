@@ -6,8 +6,7 @@ from dataclasses import dataclass, field
 import shlex
 
 CHERRYPICK_COMMANDS = ("/cherrypick", "/cherry-pick")
-# @suanova-bot is the canonical handle; @suanova-agent is accepted as an alias.
-MENTIONS = ("@suanova-bot", "@suanova-agent")
+MENTIONS = ("@suanova-bot",)
 
 MAX_INSTRUCTION_CHARS = 16000
 
