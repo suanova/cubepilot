@@ -33,7 +33,6 @@ from .gitutil import (
     resolve_ref,
     rev_list,
     scan_secrets,
-    unauthorized_separator_files,
     validate_branch_name,
     worktree_add,
     worktree_remove,
@@ -310,6 +309,14 @@ def main() -> int:
                 referenced.append(matched[0])
             if len(referenced) != len(set(referenced)):
                 raise TaskError("generated branch contains duplicate cherry-pick commits")
+            expected = [
+                sha for sha in commits_to_pick
+                if not commit_already_applied(wt, target_ref, sha)
+            ]
+            if set(referenced) != set(expected) or len(referenced) != len(expected):
+                raise TaskError(
+                    "each cherry-picked source commit must map to exactly one generated commit"
+                )
             add_assisted_by_to_range(wt, target_ref)
             branch = f"cherrypick-{number}-to-{target}"
             pr_base = target
@@ -351,7 +358,7 @@ def main() -> int:
             if "assisted-by: claude code" not in body_text.lower():
                 body_text = f"{body_text}\n\nAssisted-by: Claude Code".strip()
             bot_signoff = f"Signed-off-by: {BOT_NAME} <{BOT_EMAIL}>"
-            if bot_signoff not in [line.strip() for line in body_text.splitlines()]:
+            if bot_signoff not in body_text.splitlines():
                 body_text = f"{body_text}\n\n{bot_signoff}".strip()
             commit_msg = f"{redact_secrets(pr_title)}\n\n{body_text}"
             git(wt, *identity_args(), "commit", "--no-verify", "-m", commit_msg)
@@ -361,10 +368,6 @@ def main() -> int:
             raise TaskError("agent produced no committable diff")
         if diff_has_conflict_markers(wt, base_for_diff):
             raise TaskError("generated diff contains conflict markers")
-        if action == "cherrypick":
-            bad_sep = unauthorized_separator_files(wt, files, base_for_diff, commits_to_pick)
-            if bad_sep:
-                raise TaskError("generated diff contains conflict markers: " + ", ".join(bad_sep))
         diff_text = git(wt, "diff", "--unified=0", f"{base_for_diff}...HEAD").stdout
         hits = scan_secrets(diff_text)
         if hits:

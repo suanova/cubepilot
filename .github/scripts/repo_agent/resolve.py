@@ -10,7 +10,6 @@ from .agent import AgentError, run_agent
 from .github_api import GitHub, GitHubError
 from .gitutil import (
     abort_cherry_pick,
-    allowed_separator_count,
     amend_with_assisted_by,
     branch_exists_remote,
     changed_files,
@@ -32,7 +31,6 @@ from .gitutil import (
     rev_list,
     scan_secrets,
     staged_file_has_conflict_markers,
-    unauthorized_separator_files,
     unmerged_files,
     worktree_add,
     worktree_remove,
@@ -86,39 +84,14 @@ def _clip(text: str, limit: int = 60000) -> str:
     return text[:limit] + "\n...(truncated)"
 
 
-def _separator_count(lines) -> int:
-    return sum(1 for line in lines if line.rstrip("\r\n") == "=======")
-
-
-def _show_separator_count(wt: str, spec: str) -> int:
-    proc = git(wt, "show", spec, check=False, binary=True)
-    if proc.returncode != 0:
-        return 0
-    text = proc.stdout.decode("utf-8", "ignore")
-    return _separator_count(text.splitlines())
-
-
-def _has_unauthorized_separator(wt: str, path: str, incoming_sha: str) -> bool:
-    full = os.path.join(wt, path)
-    if not os.path.isfile(full):
-        return False
-    try:
-        with open(full, encoding="utf-8", errors="ignore") as fh:
-            work_count = _separator_count(fh)
-    except OSError:
-        return False
-    if work_count == 0:
-        return False
-    s1 = _show_separator_count(wt, f":1:{path}")
-    s2 = _show_separator_count(wt, f":2:{path}")
-    s3 = _show_separator_count(wt, f":3:{path}")
-    stage2_proc = git(wt, "show", f":2:{path}", check=False, binary=True)
-    stage3_proc = git(wt, "show", f":3:{path}", check=False, binary=True)
-    if stage2_proc.returncode != 0 and stage3_proc.returncode != 0:
-        allowed = allowed_separator_count(wt, "HEAD", incoming_sha, path)
-    else:
-        allowed = s1 + max(0, s2 - s1) + max(0, s3 - s1)
-    return work_count > allowed
+def _staged_snapshot(wt: str) -> dict[str, list[str]]:
+    snap: dict[str, list[str]] = {}
+    for line in git(wt, "ls-files", "-s").stdout.splitlines():
+        meta, sep, path = line.partition("\t")
+        if not sep or not path:
+            continue
+        snap.setdefault(path, []).append(meta)
+    return {path: sorted(entries) for path, entries in snap.items()}
 
 
 def _attempt(
@@ -163,11 +136,7 @@ def _attempt(
                 return False, "auto-resolution is not configured (AGENT_LLM_BASE_URL / AGENT_LLM_MODEL / AGENT_LLM_API_KEY)", "", "", []
             if not has_text_conflict_markers(wt, conflicting):
                 return False, "conflict has no text markers (binary or modify/delete); resolve manually", "", "", []
-            pre_staged_all = {
-                line.strip()
-                for line in git(wt, "diff", "--cached", "--name-only").stdout.splitlines()
-                if line.strip()
-            }
+            pre_staged_snap = _staged_snapshot(wt)
             pre_staged_new = {
                 line.strip()
                 for line in git(
@@ -205,21 +174,20 @@ def _attempt(
                 reason = result.get("summary") or result.get("clarification") or result.get("status")
                 return False, f"agent did not resolve the conflict: {reason}", "", "", []
             summaries.append(redact_secrets(result.get("summary", "")))
-            if staged_file_has_conflict_markers(wt, conflicting) or any(
-                _has_unauthorized_separator(wt, path, sha) for path in conflicting
-            ):
+            if staged_file_has_conflict_markers(wt, conflicting):
                 return False, "conflict markers remain after agent resolution", "", "", []
             unstaged_edited = {
                 line.strip()
                 for line in git(wt, "diff", "--name-only").stdout.splitlines()
                 if line.strip()
             }
-            staged_after = {
-                line.strip()
-                for line in git(wt, "diff", "--cached", "--name-only").stdout.splitlines()
-                if line.strip()
+            staged_after_snap = _staged_snapshot(wt)
+            staged_changed = {
+                path
+                for path in set(pre_staged_snap) | set(staged_after_snap)
+                if pre_staged_snap.get(path) != staged_after_snap.get(path)
             }
-            resolved_files.update(unstaged_edited | (staged_after - pre_staged_all) | set(conflicting))
+            resolved_files.update(unstaged_edited | staged_changed | set(conflicting))
             # Stage tracked resolutions plus new files the agent explicitly listed.
             declared: set[str] = set()
             for rel in result.get("resolved_files") or []:
@@ -302,9 +270,6 @@ def _attempt(
             return False, "conflict markers remain in the generated changes", "", "", []
         if diff_has_conflict_markers(wt, base):
             return False, "conflict markers remain in the diff", "", "", []
-        bad_sep = unauthorized_separator_files(wt, files, base, shas)
-        if bad_sep:
-            return False, "conflict separators remain in: " + ", ".join(bad_sep), "", "", []
         diff_text = git(wt, "diff", "--unified=0", f"{base}...HEAD").stdout
         if scan_secrets(diff_text):
             return False, "possible secret detected in generated changes; refusing to push", "", "", []

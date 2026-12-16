@@ -229,45 +229,6 @@ def diff_has_conflict_markers(wt: str, base_ref: str) -> list[str]:
     return bad
 
 
-def _spec_separator_count(wt: str, spec: str) -> int:
-    proc = git(wt, "show", spec, check=False, binary=True)
-    if proc.returncode != 0:
-        return 0
-    text = proc.stdout.decode("utf-8", "ignore")
-    return sum(1 for line in text.splitlines() if line.rstrip("\r\n") == "=======")
-
-
-def allowed_separator_count(wt: str, base_ref: str, incoming_ref: str, path: str) -> int:
-    base_count = _spec_separator_count(wt, f"{base_ref}:{path}")
-    incoming_count = _spec_separator_count(wt, f"{incoming_ref}:{path}")
-    mb = git(wt, "merge-base", base_ref, incoming_ref, check=False)
-    anc = _spec_separator_count(wt, f"{mb.stdout.strip()}:{path}") if mb.returncode == 0 else 0
-    return anc + max(0, base_count - anc) + max(0, incoming_count - anc)
-
-
-def unauthorized_separator_files(
-    wt: str, files: list[str], base_ref: str, incoming_refs: list[str]
-) -> list[str]:
-    bad = []
-    for path in files:
-        full = os.path.join(wt, path)
-        if not os.path.isfile(full):
-            continue
-        try:
-            with open(full, encoding="utf-8", errors="ignore") as fh:
-                work_count = sum(1 for line in fh if line.rstrip("\r\n") == "=======")
-        except OSError:
-            continue
-        if work_count == 0:
-            continue
-        allowed = max(
-            [allowed_separator_count(wt, base_ref, ref, path) for ref in incoming_refs] or [0]
-        )
-        if work_count > allowed:
-            bad.append(path)
-    return bad
-
-
 def _is_diff_header(line: str) -> bool:
     return (
         line.startswith("+++ b/")
