@@ -23,8 +23,8 @@ Final response requirements:
 - For "needs_clarification", put the question in clarification.
 - For "success" with normal code work, set action="task", pr_title, and pr_body.
 - For "success" with a cherry-pick request, set action="cherrypick" and target_branch.
-- Include resolved_files with repo-relative paths for every file you modified or created during conflict
-  resolution (list new files explicitly), and remove temporary/scratch files before finishing.
+- In resolved_files, list repo-relative paths for files you created (and files modified during conflict
+  resolution). Remove temporary/scratch files before finishing.
 """
 
 

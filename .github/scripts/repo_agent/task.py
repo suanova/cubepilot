@@ -44,6 +44,50 @@ class TaskError(RuntimeError):
     pass
 
 
+def _clean_title(*candidates: object) -> str:
+    for candidate in candidates:
+        if not candidate:
+            continue
+        for line in str(candidate).splitlines():
+            line = line.strip()
+            if line:
+                return line[:200]
+    return "Agent task"
+
+
+def _declared_paths(wt: str, result: dict) -> set[str]:
+    declared: set[str] = set()
+    for rel in result.get("resolved_files") or []:
+        rel = str(rel).strip()
+        if not rel:
+            continue
+        norm = os.path.normpath(rel)
+        if os.path.isabs(rel) or norm.startswith(".."):
+            continue
+        full = os.path.join(wt, norm)
+        if norm == "." or os.path.isdir(full):
+            raise TaskError(f"resolved_files must list files, not directories: {rel}")
+        if os.path.isfile(full) or os.path.islink(full):
+            declared.add(norm)
+    return declared
+
+
+def _stage_agent_changes(wt: str, result: dict) -> None:
+    declared = _declared_paths(wt, result)
+    git(wt, "add", "-u", check=False)
+    for path in sorted(declared):
+        git(wt, "add", "--", path)
+    untracked = [
+        line.strip()
+        for line in git(wt, "ls-files", "--others", "--exclude-standard").stdout.splitlines()
+        if line.strip()
+    ]
+    if untracked:
+        raise TaskError(
+            "agent left untracked files not listed in resolved_files: " + ", ".join(untracked[:20])
+        )
+
+
 def _clip(text: str, limit: int = 50000) -> str:
     if len(text) <= limit:
         return text
@@ -108,6 +152,7 @@ def main() -> int:
     verify_command = os.environ.get("VERIFY_COMMAND", "")
     run_url_value = run_url()
     run_id = os.environ.get("GITHUB_RUN_ID", "")
+    run_attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "")
 
     if not token or not repo or not number or not instruction_b64:
         print("missing required environment for task flow", file=sys.stderr)
@@ -205,6 +250,13 @@ def main() -> int:
                 raise TaskError("could not determine commits to cherry-pick for this PR")
             if has_tracked_changes(wt):
                 raise TaskError("agent left uncommitted tracked changes during a cherry-pick task")
+            untracked = [
+                line.strip()
+                for line in git(wt, "ls-files", "--others", "--exclude-standard").stdout.splitlines()
+                if line.strip()
+            ]
+            if untracked:
+                raise TaskError("agent left untracked files: " + ", ".join(untracked[:20]))
             target_ref = f"refs/remotes/origin/{target}"
             if not is_ancestor(wt, target_ref, "HEAD"):
                 raise TaskError("agent's commits are not based on the target branch")
@@ -256,52 +308,27 @@ def main() -> int:
                 ]
                 if any(author != BOT_EMAIL for author in authors):
                     raise TaskError("generated commits are not authored by the agent")
-            if pr:
-                base_for_diff = base_ref
-                pr_base = base_branch
-                branch = f"task-{number}-{run_id or _random_suffix()}"
-                pr_title = result.get("pr_title") or result.get("summary") or f"Agent task for #{number}"
-                pr_title = pr_title.splitlines()[0][:200]
-                pr_body = result.get("pr_body") or result.get("summary") or ""
-                # Squash agent-created commits and uncommitted edits into one commit.
-                git(wt, "add", "-A", check=False)
-                has_staged = bool(git(wt, "diff", "--cached", "--name-only").stdout.strip())
-                ahead = rev_list(wt, f"{base_ref}..HEAD")
-                if not has_staged and not ahead:
-                    raise TaskError("agent produced no changes")
-                if ahead:
-                    git(wt, "reset", "--soft", base_ref)
-                    git(wt, "add", "-A")
-                body_text = redact_secrets(pr_body).strip()
-                if "assisted-by: claude code" not in body_text.lower():
-                    body_text = f"{body_text}\n\nAssisted-by: Claude Code".strip()
-                if not any(line.startswith("Signed-off-by:") for line in body_text.splitlines()):
-                    body_text = f"{body_text}\n\nSigned-off-by: {BOT_NAME} <{BOT_EMAIL}>".strip()
-                commit_msg = f"{redact_secrets(pr_title)}\n\n{body_text}"
-                git(wt, *identity_args(), "commit", "--no-verify", "-m", commit_msg)
-            else:
-                # Issue-triggered task: still based on the default/base branch.
-                base_for_diff = base_ref
-                pr_base = base_branch
-                branch = f"task-{number}-{run_id or _random_suffix()}"
-                pr_title = result.get("pr_title") or result.get("summary") or f"Agent task for #{number}"
-                pr_title = pr_title.splitlines()[0][:200]
-                pr_body = result.get("pr_body") or result.get("summary") or ""
-                git(wt, "add", "-A", check=False)
-                has_staged = bool(git(wt, "diff", "--cached", "--name-only").stdout.strip())
-                ahead = rev_list(wt, f"{base_ref}..HEAD")
-                if not has_staged and not ahead:
-                    raise TaskError("agent produced no changes")
-                if ahead:
-                    git(wt, "reset", "--soft", base_ref)
-                    git(wt, "add", "-A")
-                body_text = redact_secrets(pr_body).strip()
-                if "assisted-by: claude code" not in body_text.lower():
-                    body_text = f"{body_text}\n\nAssisted-by: Claude Code".strip()
-                if not any(line.startswith("Signed-off-by:") for line in body_text.splitlines()):
-                    body_text = f"{body_text}\n\nSigned-off-by: {BOT_NAME} <{BOT_EMAIL}>".strip()
-                commit_msg = f"{redact_secrets(pr_title)}\n\n{body_text}"
-                git(wt, *identity_args(), "commit", "--no-verify", "-m", commit_msg)
+            suffix = (run_id or _random_suffix()) + (
+                f"-{run_attempt}" if run_id and run_attempt else ""
+            )
+            base_for_diff = base_ref
+            pr_base = base_branch
+            branch = f"task-{number}-{suffix}"
+            pr_title = _clean_title(result.get("pr_title"), result.get("summary"), f"Agent task for #{number}")
+            pr_body = result.get("pr_body") or result.get("summary") or ""
+            ahead = rev_list(wt, f"{base_ref}..HEAD")
+            if ahead:
+                git(wt, "reset", "--soft", base_ref)
+            _stage_agent_changes(wt, result)
+            if not git(wt, "diff", "--cached", "--name-only").stdout.strip():
+                raise TaskError("agent produced no changes")
+            body_text = redact_secrets(pr_body).strip()
+            if "assisted-by: claude code" not in body_text.lower():
+                body_text = f"{body_text}\n\nAssisted-by: Claude Code".strip()
+            if not any(line.startswith("Signed-off-by:") for line in body_text.splitlines()):
+                body_text = f"{body_text}\n\nSigned-off-by: {BOT_NAME} <{BOT_EMAIL}>".strip()
+            commit_msg = f"{redact_secrets(pr_title)}\n\n{body_text}"
+            git(wt, *identity_args(), "commit", "--no-verify", "-m", commit_msg)
 
         files = changed_files(wt, base_for_diff)
         if not files:

@@ -75,21 +75,39 @@ def _skip_or_abort(wt: str) -> bool:
     return False
 
 
+def _clip(text: str, limit: int = 60000) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit] + "\n...(truncated)"
+
+
+def _separator_count(lines) -> int:
+    return sum(1 for line in lines if line.rstrip("\r\n") == "=======")
+
+
 def _has_unauthorized_separator(wt: str, path: str) -> bool:
     full = os.path.join(wt, path)
     if not os.path.isfile(full):
         return False
     try:
         with open(full, encoding="utf-8", errors="ignore") as fh:
-            if not any(line.rstrip("\r\n") == "=======" for line in fh):
-                return False
+            work_count = _separator_count(fh)
     except OSError:
         return False
+    if work_count == 0:
+        return False
+    allowed = 0
+    stage_found = False
     for stage in (2, 3):
         proc = git(wt, "show", f":{stage}:{path}", check=False)
-        if proc.returncode == 0 and any(line.strip() == "=======" for line in proc.stdout.splitlines()):
-            return False
-    return True
+        if proc.returncode == 0:
+            stage_found = True
+            allowed = max(allowed, _separator_count(proc.stdout.splitlines()))
+    if not stage_found:
+        head = git(wt, "show", f"HEAD:{path}", check=False)
+        if head.returncode == 0:
+            allowed = _separator_count(head.stdout.splitlines())
+    return work_count > allowed
 
 
 def _attempt(
@@ -388,7 +406,7 @@ def main() -> int:
             if run_url_value:
                 lines.append(f"Run: {run_url_value}")
             try:
-                api.post_comment(pr_number, "\n".join(lines))
+                api.post_comment(pr_number, _clip("\n".join(lines)))
             except GitHubError as exc:
                 print(f"could not post failure comment: {exc}", file=sys.stderr)
             continue
@@ -446,7 +464,7 @@ def main() -> int:
                     head=branch,
                     base=target,
                     title=f"[cherrypick {target}] {pr_title}"[:256],
-                    body="\n".join(body_lines),
+                    body=_clip("\n".join(body_lines)),
                     draft=True,
                 )
             except Exception:
@@ -465,7 +483,7 @@ def main() -> int:
             if run_url_value:
                 comment += f"\nRun: {run_url_value}"
             try:
-                api.post_comment(pr_number, comment)
+                api.post_comment(pr_number, _clip(comment))
             except Exception as exc:  # noqa: BLE001
                 print(f"could not post success comment: {exc}", file=sys.stderr)
         except Exception as exc:  # noqa: BLE001

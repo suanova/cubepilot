@@ -76,7 +76,14 @@ def auth_env(token: str, repo: str) -> dict[str, str]:
 
 
 def identity_args() -> list[str]:
-    return ["-c", f"user.name={BOT_NAME}", "-c", f"user.email={BOT_EMAIL}"]
+    return [
+        "-c",
+        f"user.name={BOT_NAME}",
+        "-c",
+        f"user.email={BOT_EMAIL}",
+        "-c",
+        "core.hooksPath=/dev/null",
+    ]
 
 
 def identity_env() -> dict[str, str]:
@@ -207,10 +214,29 @@ def staged_file_has_conflict_markers(wt: str, files: list[str]) -> bool:
 def diff_has_conflict_markers(wt: str, base_ref: str) -> list[str]:
     proc = git(wt, "diff", "--unified=0", f"{base_ref}...HEAD")
     bad = []
+    current_file = None
+    separator_cache: dict[str, bool] = {}
+
+    def base_has_separator(path: str) -> bool:
+        if path not in separator_cache:
+            show = git(wt, "show", f"{base_ref}:{path}", check=False)
+            separator_cache[path] = show.returncode != 0 or any(
+                line.rstrip("\r\n") == "=======" for line in show.stdout.splitlines()
+            )
+        return separator_cache[path]
+
     for line in proc.stdout.splitlines():
+        if line.startswith("+++ b/"):
+            current_file = line[len("+++ b/") :].strip()
+            continue
+        if line.startswith("+++ "):
+            current_file = None
+            continue
         if line.startswith("+") and not line.startswith("+++"):
             content = line[1:]
             if _LENIENT_MARKER.match(content):
+                bad.append(content)
+            elif content == "=======" and current_file and not base_has_separator(current_file):
                 bad.append(content)
     return bad
 
@@ -286,7 +312,9 @@ def commit_already_applied(wt: str, base_ref: str, sha: str) -> bool:
 def delete_remote_branch(wt: str, repo: str, token: str, branch: str) -> None:
     git(
         wt,
+        *identity_args(),
         "push",
+        "--no-verify",
         repo_url(repo),
         f":refs/heads/{branch}",
         env=auth_env(token, repo),
@@ -353,7 +381,9 @@ def stage_all_and_commit(wt: str, message: str) -> bool:
 def push_branch(wt: str, repo: str, token: str, remote_branch: str) -> None:
     git(
         wt,
+        *identity_args(),
         "push",
+        "--no-verify",
         repo_url(repo),
         f"HEAD:refs/heads/{remote_branch}",
         env=auth_env(token, repo),
@@ -435,7 +465,9 @@ def pr_commits_for_cherrypick(api, workspace: str, pr: dict) -> list[str]:
     parents = parents_line.split()[1:]
     if len(parents) > 1:
         out = git(workspace, "rev-list", "--reverse", "--no-merges", f"{merge_sha}^1..{merge_sha}^2").stdout
-        return [line.strip() for line in out.splitlines() if line.strip()]
+        merge_commits = [line.strip() for line in out.splitlines() if line.strip()]
+        if merge_commits:
+            return merge_commits
 
     pull_commit_count = int(pr.get("commits") or 0)
     if pull_commit_count <= 1:
