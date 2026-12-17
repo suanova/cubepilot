@@ -2,10 +2,12 @@
 package config
 
 import (
+	"encoding/json"
 	"os"
 	"strconv"
-	"strings"
 	"time"
+
+	corev1 "k8s.io/api/core/v1"
 )
 
 // DefaultLLMEndpoint is the default OpenAI-compatible base URL of the platform
@@ -33,6 +35,18 @@ type Config struct {
 	// is used as-is; production installs that track rolling :latest builds set
 	// CUBEPILOT_AGENT_IMAGE_PULL_POLICY=Always.
 	AgentImagePullPolicy string
+
+	// AgentDataStorageClass pins the per-user data PVC; empty follows the
+	// cluster default (kind/local-path in tests). Production sets
+	// ceph-rbd-ephemeral: the workspace must stay a block volume.
+	AgentDataStorageClass string
+
+	// AgentNodeSelector and AgentTolerations schedule the per-user agent Pods.
+	// They arrive as JSON from the chart's agents.nodeSelector /
+	// agents.tolerations values -- the chart renders no agent workload, so this
+	// is the only way to place the Pods the operator creates at runtime.
+	AgentNodeSelector map[string]string
+	AgentTolerations  []corev1.Toleration
 
 	// GatewayToken is the bearer token used to authenticate against each agent
 	// gateway (mirrors gateway.auth.token in the injected openclaw.json).
@@ -62,11 +76,6 @@ type Config struct {
 	// warning (design doc §10: watermark >70% triggers cleanup/alert).
 	GCWatermark float64
 
-	// Users is the set of operator identities, one independent instance each.
-	// Defaults to a single 'admin' (per-user SA + kubeconfig identity is minted
-	// for each at deploy time; new users cannot be added from the Portal).
-	Users []string
-
 	// DefaultUser is used when a request carries no explicit operator identity.
 	DefaultUser string
 
@@ -85,6 +94,18 @@ type Config struct {
 	// ("0" disables).
 	ProbeAddr string
 
+	// LogLevel is the verbosity handed to controller-runtime and client-go.
+	// 0 emits V(0) and every error; each increment admits one more V level.
+	// Level 8 is client-go's request/response body dump, which prints whole
+	// objects -- Secret bodies included.
+	LogLevel int
+
+	// AgentLogLevel is the level the operator passes to the per-user agent
+	// Pods for their supervisor. Separate from LogLevel because the
+	// supervisor's client-go calls read Secrets: raising the operator's level
+	// to debug it must not raise theirs.
+	AgentLogLevel int
+
 	// SkillsDir is the skill repository root (shared volume). Owned by the API
 	// server (publish + seed + serve); agent Pods never mount it (the
 	// supervisor pulls over HTTP).
@@ -100,28 +121,27 @@ func Load() Config {
 		// IfNotPresent by default: the agent image tag is :latest on a chart
 		// install, and Kubernetes would otherwise default an unset policy to
 		// Always -- pulling over an image that kind just side-loaded.
-		AgentImagePullPolicy: getenv("CUBEPILOT_AGENT_IMAGE_PULL_POLICY", "IfNotPresent"),
-		GatewayToken:         os.Getenv("CUBEPILOT_GATEWAY_TOKEN"),
+		AgentImagePullPolicy:  getenv("CUBEPILOT_AGENT_IMAGE_PULL_POLICY", "IfNotPresent"),
+		AgentDataStorageClass: getenv("CUBEPILOT_AGENT_DATA_STORAGE_CLASS", ""),
+		AgentNodeSelector:     getStringMap("CUBEPILOT_AGENT_NODE_SELECTOR"),
+		AgentTolerations:      getTolerations("CUBEPILOT_AGENT_TOLERATIONS"),
+		GatewayToken:          os.Getenv("CUBEPILOT_GATEWAY_TOKEN"),
 		// Empty by default: no platform default model is seeded unless an
 		// endpoint + model are configured (the builtin template is then created
 		// model-less and LLMs are added from the Portal).
-		LLMEndpoint: getenv("CUBEPILOT_LLM_ENDPOINT", ""),
-		LLMModel:    getenv("CUBEPILOT_LLM_MODEL", ""),
-		Replicas:    getInt("CUBEPILOT_REPLICAS", 1),
-		GCWindow:    getDuration("CUBEPILOT_GC_WINDOW", 72*time.Hour),
-		GCWatermark: getFloat("CUBEPILOT_GC_WATERMARK", 0.7),
-		DefaultUser: getenv("CUBEPILOT_DEFAULT_USER", "admin"),
-		AgentPort:   getInt("CUBEPILOT_AGENT_PORT", 18789),
-		DataDir:     getenv("CUBEPILOT_DATA_DIR", "/opt/cubepilot/data"),
-		MetricsAddr: getenv("CUBEPILOT_METRICS_ADDR", "0"),
-		ProbeAddr:   getenv("CUBEPILOT_PROBE_ADDR", "0"),
-		SkillsDir:   getenv("CUBEPILOT_SKILLS_DIR", "/var/lib/cubepilot/skills"),
-	}
-	users := getenv("CUBEPILOT_USERS", "admin")
-	for _, u := range strings.Split(users, ",") {
-		if u = strings.TrimSpace(u); u != "" {
-			cfg.Users = append(cfg.Users, u)
-		}
+		LLMEndpoint:   getenv("CUBEPILOT_LLM_ENDPOINT", ""),
+		LLMModel:      getenv("CUBEPILOT_LLM_MODEL", ""),
+		Replicas:      getInt("CUBEPILOT_REPLICAS", 1),
+		GCWindow:      getDuration("CUBEPILOT_GC_WINDOW", 72*time.Hour),
+		GCWatermark:   getFloat("CUBEPILOT_GC_WATERMARK", 0.7),
+		DefaultUser:   getenv("CUBEPILOT_DEFAULT_USER", "admin"),
+		AgentPort:     getInt("CUBEPILOT_AGENT_PORT", 18789),
+		DataDir:       getenv("CUBEPILOT_DATA_DIR", "/opt/cubepilot/data"),
+		MetricsAddr:   getenv("CUBEPILOT_METRICS_ADDR", "0"),
+		ProbeAddr:     getenv("CUBEPILOT_PROBE_ADDR", "0"),
+		SkillsDir:     getenv("CUBEPILOT_SKILLS_DIR", "/var/lib/cubepilot/skills"),
+		LogLevel:      getInt("CUBEPILOT_LOG_LEVEL", 0),
+		AgentLogLevel: getInt("CUBEPILOT_AGENT_LOG_LEVEL", 0),
 	}
 	return cfg
 }
@@ -167,4 +187,32 @@ func getFloat(key string, def float64) float64 {
 		return def
 	}
 	return n
+}
+
+// getStringMap parses a JSON-encoded map env var. Invalid JSON is ignored, as
+// with the numeric helpers: a bad value must not keep the operator from
+// starting, and the Pod keeps the chart's default scheduling.
+func getStringMap(key string) map[string]string {
+	v := os.Getenv(key)
+	if v == "" {
+		return nil
+	}
+	m := map[string]string{}
+	if err := json.Unmarshal([]byte(v), &m); err != nil {
+		return nil
+	}
+	return m
+}
+
+// getTolerations parses a JSON-encoded tolerations list env var.
+func getTolerations(key string) []corev1.Toleration {
+	v := os.Getenv(key)
+	if v == "" {
+		return nil
+	}
+	var t []corev1.Toleration
+	if err := json.Unmarshal([]byte(v), &t); err != nil {
+		return nil
+	}
+	return t
 }

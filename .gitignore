@@ -29,3 +29,7 @@ Thumbs.db
 # Build output
 /dist/
 /build/
+
+# Python
+__pycache__/
+*.pyc

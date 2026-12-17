@@ -2,6 +2,7 @@ package k8s
 
 import (
 	"fmt"
+	"strconv"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -35,6 +36,17 @@ type AgentSpec struct {
 	// secondary discovery mount, never the default (issue #100 removed the
 	// placeholder-identity fallback).
 	UserKubeconfigSecret string
+	// LogLevel is the supervisor's CUBEPILOT_LOG_LEVEL inside the Pod. It
+	// comes from the operator's AgentLogLevel, not its own LogLevel.
+	LogLevel int
+	// DataStorageClassName pins the per-user data PVC to a StorageClass. Empty
+	// follows the cluster default.
+	DataStorageClassName string
+	// NodeSelector and Tolerations place the per-user Pods. Empty follows the
+	// cluster scheduler; the chart passes them through, since it renders no
+	// agent workload itself.
+	NodeSelector map[string]string
+	Tolerations  []corev1.Toleration
 }
 
 func (s AgentSpec) pvcName(user string) string { return ResourceName("data", user) }
@@ -64,7 +76,8 @@ func (s AgentSpec) DataPVCFor(name, instance string, size string) *corev1.Persis
 			Labels:    labels,
 		},
 		Spec: corev1.PersistentVolumeClaimSpec{
-			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			StorageClassName: strPtrOrNil(s.DataStorageClassName),
 			Resources: corev1.VolumeResourceRequirements{
 				Requests: corev1.ResourceList{
 					corev1.ResourceStorage: resource.MustParse(size),
@@ -72,6 +85,15 @@ func (s AgentSpec) DataPVCFor(name, instance string, size string) *corev1.Persis
 			},
 		},
 	}
+}
+
+// strPtrOrNil returns nil for an empty string so the PVC follows the cluster
+// default StorageClass instead of requesting one named "".
+func strPtrOrNil(v string) *string {
+	if v == "" {
+		return nil
+	}
+	return &v
 }
 
 // Service returns the ClusterIP service exposing the agent gateway on s.Port.
@@ -138,6 +160,8 @@ func (s AgentSpec) PodFor(name, instance, pvcName, svcName string) *corev1.Pod {
 		},
 		Spec: corev1.PodSpec{
 			ServiceAccountName: ServiceAccountName,
+			NodeSelector:       s.NodeSelector,
+			Tolerations:        s.Tolerations,
 			// Instance minimum privilege (design §6): non-root, seccomp
 			// RuntimeDefault, drop ALL capabilities. The image runs as the
 			// `node` user (uid/gid 1000); FSGroup makes the mounted PVC
@@ -151,15 +175,13 @@ func (s AgentSpec) PodFor(name, instance, pvcName, svcName string) *corev1.Pod {
 			InitContainers: []corev1.Container{
 				// Seed the workspace from the image's read-only layer into the
 				// per-instance PVC (design §3.6: runtime caches live on the
-				// instance PVC, not the image). The gateway maintains files in
-				// the workspace (e.g. TOOLS.md) -- under readOnlyRootFilesystem
-				// the image layer is not writable, so the workspace must be on
-				// the PVC.
+				// instance PVC, not the image). The copy is no-clobber, so a file
+				// the agent has since written is left alone.
 				{
 					Name:            "seed-workspace",
 					Image:           s.Image,
 					ImagePullPolicy: s.PullPolicy,
-					Command:         []string{"sh", "-c", "mkdir -p /mnt/data/workspace && cp -a /opt/cubepilot/workspace/. /mnt/data/workspace/ 2>/dev/null || true"},
+					Command:         []string{"sh", "-c", "mkdir -p /mnt/data/workspace && cp -a -n /opt/cubepilot/workspace/. /mnt/data/workspace/ 2>/dev/null || true"},
 					VolumeMounts: []corev1.VolumeMount{
 						{Name: "data", MountPath: "/mnt/data"},
 					},
@@ -186,11 +208,9 @@ func (s AgentSpec) PodFor(name, instance, pvcName, svcName string) *corev1.Pod {
 				},
 			},
 			Containers: []corev1.Container{{
-				// The supervisor is pid 1: it pulls the resolved agent config
-				// (internal API), renders skills into the PVC workspace, and
-				// runs the OpenClaw gateway as a child process. Config changes
-				// trigger a graceful gateway restart -- the pod is never
-				// deleted, so sessions/PVC/IP survive (final architecture).
+				// The supervisor is pid 1: it pulls the resolved agent config (internal API) and runs
+				// the OpenClaw gateway as a child. The gateway reloads its own config, so a config
+				// change never restarts it -- only a crashed child is respawned (never a pod delete).
 				Name:            "supervisor",
 				Image:           s.Image,
 				ImagePullPolicy: s.PullPolicy,
@@ -230,6 +250,10 @@ func (s AgentSpec) PodFor(name, instance, pvcName, svcName string) *corev1.Pod {
 					// Supervisor wiring: which user's resolved config to pull.
 					{Name: "CUBEPILOT_AGENT_USER", Value: s.AgentUser},
 					{Name: "CUBEPILOT_WORKSPACE", Value: "/home/node/.openclaw/workspace"},
+					// The supervisor's own verbosity. Set from the operator's
+					// CUBEPILOT_AGENT_LOG_LEVEL so it stays independent of the
+					// operator's level.
+					{Name: "CUBEPILOT_LOG_LEVEL", Value: strconv.Itoa(s.LogLevel)},
 					// The supervisor pulls its config from the platform API in its
 					// OWN namespace (issue #172). The chart installs into any
 					// namespace, so the URL is derived from the Pod's namespace via

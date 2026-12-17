@@ -43,90 +43,100 @@ type Server struct {
 	cr           client.Client
 	hub          *Hub
 	approvals    *ApprovalService
-	gatewayConns *gatewayConns   // nil when the gateway channel is not configured (approvalPolicy stays declarative)
+	gatewayConns *gatewayConns   // nil when the channel is not up: gated policies fail closed and the confirm view reports "unconfigured"
 	qroutes      *questionRoutes // gateway question id -> session, for ask_user events (issue #161)
 }
 
-// hitlMasterSecretName is the Secret holding the auto-generated device master
-// key (created by the API on first enable; per-user devices are derived from
-// it, so it must be stable across API restarts).
-const hitlMasterSecretName = "cubepilot-hitl-master"
+// deviceRootSecretName is the Secret holding the auto-generated device root key
+// (created by the API on first start; every per-user device identity is derived
+// from it, so it must be stable across API restarts).
+const deviceRootSecretName = "cubepilot-device-root"
 
-// EnableHITL activates the human-in-the-loop approval channel (issue #20). The
-// device master key is auto-generated and persisted in a Secret (load-or-create)
-// so enabling needs no operator-supplied key; the API's ServiceAccount only
-// needs access to that one Secret. It returns an error when the channel cannot
-// be brought up: since live chat itself runs over the gateway device channel
-// (issue #130), a missing master key leaves the API unable to serve turns at
-// all, so the caller must treat a failure as fatal rather than start
-// half-configured (issue #127).
-func (s *Server) EnableHITL() error {
+// StartGatewayChannel brings up the API's gateway device channel (issue #20):
+// approvals, ask-user questions and the live chat stream all ride the one
+// connection per user.
+//
+// The device root key is auto-generated and persisted in a Secret
+// (load-or-create), so bringing the channel up needs no operator-supplied key;
+// the API's ServiceAccount only needs access to that one Secret -- the per-user
+// devices derived from it are auto-paired by the in-pod supervisor.
+//
+// It returns an error when the channel cannot be brought up: since live chat
+// itself runs over the gateway device channel (issue #130), a missing root key
+// leaves the API unable to serve turns at all, so the caller must treat a
+// failure as fatal rather than start half-configured (issue #127).
+func (s *Server) StartGatewayChannel() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	var mk []byte
+	var rk []byte
 	var sec corev1.Secret
-	err := s.cr.Get(ctx, types.NamespacedName{Namespace: s.cfg.Namespace, Name: hitlMasterSecretName}, &sec)
+	err := s.cr.Get(ctx, types.NamespacedName{Namespace: s.cfg.Namespace, Name: deviceRootSecretName}, &sec)
 	switch {
 	case err == nil:
 		// The key is stored Base64-encoded; decode so a restarted API derives
 		// the same device identities as the process that created the Secret.
 		encoded := sec.Data["key"]
-		// Assign to the function-level mk (not `mk, derr :=`, which would shadow
-		// it inside this case and leave the outer mk empty) so a restarted API
-		// actually re-uses the persisted key and keeps HITL on (issue #128).
+		// Assign to the function-level rk (not `rk, derr :=`, which would shadow
+		// it inside this case and leave the outer rk empty) so a restarted API
+		// actually re-uses the persisted key and keeps the channel up (issue #128).
 		var derr error
-		mk, derr = base64.StdEncoding.DecodeString(string(encoded))
-		if derr != nil || len(mk) == 0 {
-			return fmt.Errorf("hitl: master Secret %s has an invalid 'key'", hitlMasterSecretName)
+		rk, derr = base64.StdEncoding.DecodeString(string(encoded))
+		if derr != nil || len(rk) == 0 {
+			return fmt.Errorf("gateway: device root Secret %s has an invalid 'key'", deviceRootSecretName)
 		}
 	case apierrors.IsNotFound(err):
-		mk = make([]byte, 32)
-		if _, rerr := rand.Read(mk); rerr != nil {
-			return fmt.Errorf("hitl: generate master key: %w", rerr)
+		rk = make([]byte, 32)
+		if _, rerr := rand.Read(rk); rerr != nil {
+			return fmt.Errorf("gateway: generate device root key: %w", rerr)
 		}
 		sec = corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{Name: hitlMasterSecretName, Namespace: s.cfg.Namespace},
-			Data:       map[string][]byte{"key": []byte(base64.StdEncoding.EncodeToString(mk))},
+			ObjectMeta: metav1.ObjectMeta{Name: deviceRootSecretName, Namespace: s.cfg.Namespace},
+			Data:       map[string][]byte{"key": []byte(base64.StdEncoding.EncodeToString(rk))},
 		}
 		if cerr := s.cr.Create(ctx, &sec); cerr != nil {
 			if !apierrors.IsAlreadyExists(cerr) {
-				return fmt.Errorf("hitl: ensure master Secret: %w", cerr)
+				return fmt.Errorf("gateway: ensure device root Secret: %w", cerr)
 			}
 			// Lost the create race to a peer replica: adopt the winner's persisted
 			// key so every replica derives the same device identities. Only a
-			// successful read + decode replaces mk -- never fall through to
+			// successful read + decode replaces rk -- never fall through to
 			// ConfigureGateway with the random bytes we just generated, which would
 			// leave the API with unstable (unpersisted) device identities.
 			var got corev1.Secret
-			if rerr := s.cr.Get(ctx, types.NamespacedName{Namespace: s.cfg.Namespace, Name: hitlMasterSecretName}, &got); rerr != nil {
-				return fmt.Errorf("hitl: read master Secret after create race: %w", rerr)
+			if rerr := s.cr.Get(ctx, types.NamespacedName{Namespace: s.cfg.Namespace, Name: deviceRootSecretName}, &got); rerr != nil {
+				return fmt.Errorf("gateway: read device root Secret after create race: %w", rerr)
 			}
 			var derr error
-			mk, derr = base64.StdEncoding.DecodeString(string(got.Data["key"]))
-			if derr != nil || len(mk) == 0 {
-				return fmt.Errorf("hitl: winner master Secret has an invalid 'key'")
+			rk, derr = base64.StdEncoding.DecodeString(string(got.Data["key"]))
+			if derr != nil || len(rk) == 0 {
+				return fmt.Errorf("gateway: winner device root Secret has an invalid 'key'")
 			}
 		}
 	default:
-		return fmt.Errorf("hitl: read master Secret: %w", err)
+		return fmt.Errorf("gateway: read device root Secret: %w", err)
 	}
 
-	m := ConfigureGateway(s.mgr, s.cfg.GatewayToken, mk, s.logf)
+	m := ConfigureGateway(s.mgr, s.cfg.GatewayToken, rk, s.logf)
 	if m == nil {
-		return fmt.Errorf("hitl: cannot configure the approval channel (missing manager or gateway token)")
+		return fmt.Errorf("gateway: cannot build the channel manager (missing instance manager or gateway token)")
 	}
 	s.gatewayConns = m
-	s.approvals.SetResolver(m)
+	s.approvals.SetGateway(m)
+	// Turn-scoped approval ("allow-turn") lives on the live turn itself: arming
+	// is atomic with the turn being alive, and the mark dies with the turn
+	// object when releaseLive removes it.
+	s.approvals.SetTurnApprovals(m)
 	m.bridge = func(user string, ev ws.ApprovalRequested) {
-		s.approvals.Begin(user, pendingApproval{
-			ApprovalID: ev.ID,
-			SessionKey: ev.Request.SessionKey,
-			Tool:       "exec",
-			Command:    ev.Request.Command,
-			Message:    ev.Request.WarningText,
-			CreatedAt:  time.Now(),
-		})
+		s.approvals.RelayRequested(user, ev)
+	}
+	// An approval the gateway ended by itself -- a decision taken anywhere, an
+	// expiry, or a run aborted or lost gateway-side -- is relayed to its session's
+	// stream from the broadcast. The broadcast carries the request, so it names
+	// the session on its own: nothing the platform remembered is consulted, and
+	// an approval this process never saw still reaches the right card.
+	m.approvalResolved = func(user string, ev ws.ApprovalResolved) {
+		s.relayApprovalResolved(user, ev)
 	}
 	// Ask-user questions ride the same device connection (issue #161): a
 	// question the agent is blocked on is relayed onto the parked turn's SSE
@@ -137,7 +147,7 @@ func (s *Server) EnableHITL() error {
 	m.questionResolved = func(_ string, res ws.QuestionResolved) {
 		s.relayQuestionResolved(res)
 	}
-	s.logf("hitl: master key %s ensured; write confirmations enabled", hitlMasterSecretName)
+	s.logf("gateway: device root key %s ensured; chat and write confirmations enabled", deviceRootSecretName)
 	return nil
 }
 
@@ -170,8 +180,7 @@ func (s *Server) Handler() http.Handler {
 	// published skill is tar content on the API-owned repository, not a Skill
 	// CR.
 	mux.HandleFunc("/api/v1/sessions", s.handleSessions)
-	mux.HandleFunc("/api/v1/sessions/", s.handleSessionSubresource) // {key}/messages|approval[/pending]|question[/pending]|abort|turn
-	mux.HandleFunc("/api/v1/messages", s.handleMessages)
+	mux.HandleFunc("/api/v1/sessions/", s.handleSessionSubresource) // {key}/messages|turn[/events]|approvals[/decision]|questions[/answer|cancel]|abort, or the bare {key} itself
 	mux.HandleFunc("/api/v1/audit", s.handleAudit)
 	mux.HandleFunc("/api/v1/skills/{name}/publish", s.handlePublishSkill)
 
@@ -182,7 +191,7 @@ func (s *Server) Handler() http.Handler {
 	// issue #148.
 	// Three of these read or write more than one CR holds: agent/config and
 	// agent/approval recompute the template values the instance inherits
-	// (nothing merged is stored in status), approvalView adds the live HITL
+	// (nothing merged is stored in status), approvalView adds the live gateway
 	// channel state, and llms writes AgentTemplate.spec.providers together with
 	// the credential Secret it references.
 	mux.HandleFunc("/api/v1/agenttemplates", s.handleAgentTemplates)
@@ -218,40 +227,178 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeNotFound(w, "no such endpoint")
 	})
-	return logRequests(mux)
+	return s.logRequests(mux)
 }
 
 // handleSessionSubresource routes the per-session subresources under
-// /api/v1/sessions/{key}/: the conversation itself (messages), the
-// human-in-the-loop endpoints (approval, question), and the turn controls
-// (abort, turn). History (messages) is served from the live runtime session --
-// the runtime is the only source of truth for conversation content (design
-// §3.6), so reading it requires the instance to be warm.
+// /api/v1/sessions/{key}/: the conversation itself (messages), the turn
+// controls and its observation stream (turn, turn/events, abort), and the
+// human-in-the-loop resources (approvals, questions). History (messages) is
+// served from the live runtime session -- the runtime is the only source of
+// truth for conversation content (design §3.6), so reading it requires the
+// instance to be warm. A new conversation names itself: the client proposes the
+// key on the first POST, which is also the moment the conversation really
+// begins, so there is no create route and no server-minted key to report back.
+//
+// DELETE is matched before the suffixes, because no subresource under this
+// prefix accepts it: they are read with GET and acted on with POST. So a DELETE
+// can always mean "the session this path names", and the key is the whole
+// remainder -- reserved suffix included. A key that itself ends in one of the
+// suffixes below ("agent:main:a/messages") is deleted, not answered by the
+// subresource of that name.
+//
+// For every other method the known suffixes come first, because they are what
+// makes those paths subresources at all. Everything else under the prefix is the
+// session itself: the bare-key route, which only DELETE acts on, so a non-DELETE
+// method there gets handleSessionDelete's 405.
+//
+// Every suffix is a fixed trailing literal, and that is a constraint rather
+// than a style: the session key is allowed to contain slashes, so the key is
+// recovered by stripping a known suffix off the whole remainder. A path
+// parameter in the middle (the shape "/approvals/{id}/decision" would want)
+// cannot be told apart from such a key -- "agent:main:a/approvals/xyz" is a
+// legal key -- so the ids these routes act on travel in the request body
+// instead. See api-conventions.md §3.
+//
+// That fallthrough is deliberately not a refusal. The key is the whole
+// remainder, so a session key containing a slash is reachable exactly as it is
+// on the subresource routes ("/api/v1/sessions/a/b" is the session "a/b"), and
+// a suffix this router does not know is indistinguishable from such a key. The
+// cost of an unknown suffix being answered by the endpoint that names it is
+// therefore paid on purpose; nothing here can tell a client's typo from a
+// session somebody actually named that way.
 func (s *Server) handleSessionSubresource(w http.ResponseWriter, r *http.Request) {
 	switch {
+	case r.Method == http.MethodDelete:
+		s.handleSessionDelete(w, r)
 	case strings.HasSuffix(r.URL.Path, "/messages"):
+		// GET reads the transcript; POST appends a message and answers with the
+		// SSE stream of the turn that message starts.
+		if r.Method == http.MethodPost {
+			s.handleMessages(w, r)
+			return
+		}
 		s.handleHistory(w, r)
-	case strings.HasSuffix(r.URL.Path, "/approval/pending"):
-		s.handlePendingApproval(w, r)
-	case strings.HasSuffix(r.URL.Path, "/approval"):
-		s.handleApproval(w, r)
-	case strings.HasSuffix(r.URL.Path, "/question/pending"):
-		s.handlePendingQuestion(w, r)
-	case strings.HasSuffix(r.URL.Path, "/question"):
-		s.handleQuestion(w, r)
-	case strings.HasSuffix(r.URL.Path, "/abort"):
-		s.handleAbort(w, r)
+	case strings.HasSuffix(r.URL.Path, "/turn/events"):
+		s.handleSessionStream(w, r)
 	case strings.HasSuffix(r.URL.Path, "/turn"):
 		s.handleTurnStatus(w, r)
+	case strings.HasSuffix(r.URL.Path, "/approvals/decision"):
+		s.handleApproval(w, r)
+	case strings.HasSuffix(r.URL.Path, "/approvals"):
+		s.handlePendingApproval(w, r)
+	case strings.HasSuffix(r.URL.Path, "/questions/answer"):
+		s.handleQuestion(w, r)
+	case strings.HasSuffix(r.URL.Path, "/questions/cancel"):
+		s.handleQuestionCancel(w, r)
+	case strings.HasSuffix(r.URL.Path, "/questions"):
+		s.handlePendingQuestion(w, r)
+	case strings.HasSuffix(r.URL.Path, "/abort"):
+		s.handleAbort(w, r)
 	default:
-		writeNotFound(w, "unknown session subresource")
+		s.handleSessionDelete(w, r)
 	}
 }
 
-func logRequests(next http.Handler) http.Handler {
+// logRequests records one line per request: method, path, status, response
+// size and duration.
+//
+// Two kinds of traffic are skipped rather than logged at a lower level. An
+// access log belongs with the component's own messages, which are always
+// visible, and both of the following would bury what a human is looking for:
+//
+//   - Probe paths: the kubelet polls /healthz and /readyz every few seconds,
+//     and Prometheus scrapes /metrics on its own interval.
+//   - The /internal/ surface: the supervisor's poll loop ticks every 10s
+//     (supervisor.go's PollInterval) and each tick makes two calls into this
+//     surface, fetchConfig and syncCredentials -- machine traffic, never
+//     human- or browser-facing, that would otherwise add up to thousands of
+//     lines a day per agent Pod.
+func (s *Server) logRequests(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		next.ServeHTTP(w, r)
+		if isProbePath(r.URL.Path) || isInternalAPIPath(r.URL.Path) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		start := time.Now()
+		next.ServeHTTP(rec, r)
+		// EscapedPath, not Path: Path is percent-decoded, so an unauthenticated
+		// request to /%0aFAKE_RECORD would arrive here with a real newline and
+		// turn one request into two log records, the second forged. The escaped
+		// form keeps every request on exactly one line.
+		s.logf("%s %s %d %dB %s", r.Method, r.URL.EscapedPath(), rec.status, rec.bytes,
+			time.Since(start).Round(time.Millisecond))
 	})
+}
+
+// isProbePath reports whether path is polled on a fixed interval by the
+// kubelet or by Prometheus scraping. Only /healthz and /metrics are registered
+// today (server.go:175-176); /readyz is listed because a readiness endpoint is
+// the obvious next one and the cost of the extra case is nothing.
+func isProbePath(path string) bool {
+	switch path {
+	case "/healthz", "/readyz", "/metrics":
+		return true
+	}
+	return false
+}
+
+// isInternalAPIPath reports whether path is one of the supervisor-to-api
+// machine routes registered under /internal/ (server.go:222-224): agent
+// config, gateway credentials and skill tarball pulls. None of these are
+// human- or browser-facing, so they get the same access-log skip as probes,
+// for a different reason -- fixed-interval polling volume rather than
+// infrastructure noise.
+func isInternalAPIPath(path string) bool {
+	return strings.HasPrefix(path, "/internal/")
+}
+
+// statusRecorder captures what the handler wrote, which the wrapped
+// ResponseWriter does not expose.
+//
+// Flush is required, not optional: SSE handlers assert w.(http.Flusher)
+// (handlers.go:153) and a wrapper without it turns every streaming response
+// into a failure.
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+	bytes  int
+	// final is set once a non-informational status has been recorded. net/http
+	// ignores a second WriteHeader and logs "superfluous response.WriteHeader
+	// call", so recording the latest value would report a status the client
+	// never received.
+	final bool
+}
+
+func (r *statusRecorder) WriteHeader(status int) {
+	// 1xx is provisional, not final: 103 Early Hints precedes the real status,
+	// and the handler may still send it. 101 is the exception -- it ends the
+	// HTTP exchange rather than preceding anything.
+	if status >= 100 && status <= 199 && status != http.StatusSwitchingProtocols {
+		r.ResponseWriter.WriteHeader(status)
+		return
+	}
+	if !r.final {
+		r.status = status
+		r.final = true
+	}
+	r.ResponseWriter.WriteHeader(status)
+}
+
+// Write needs no status bookkeeping: status starts at StatusOK, which is the
+// status net/http sends for a body written without a WriteHeader call.
+
+func (r *statusRecorder) Write(b []byte) (int, error) {
+	n, err := r.ResponseWriter.Write(b)
+	r.bytes += n
+	return n, err
+}
+
+func (r *statusRecorder) Flush() {
+	if f, ok := r.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
 }
 
 // logf is a small helper for handler-side logging.

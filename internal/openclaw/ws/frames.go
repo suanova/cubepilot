@@ -49,16 +49,23 @@ func (e *frameError) reason() string {
 	return d.Reason
 }
 
-// rpcError is a failed method call surfaced to callers. Reason carries the
-// gateway's structured detail.reason when it sends one (e.g. QUESTION_NOT_FOUND
-// / QUESTION_ALREADY_TERMINAL), which callers map onto HTTP statuses.
-type rpcError struct {
+// RPCError is a failed method call surfaced to callers. Code carries the
+// gateway's protocol error code (UNAVAILABLE, INVALID_REQUEST, FORBIDDEN, ...)
+// and Reason the structured detail.reason when the frame sends one (e.g.
+// QUESTION_NOT_FOUND, session-changed). Callers map both onto their own
+// statuses without parsing message text.
+//
+// It is exported because a caller above this package has to tell those failures
+// apart: the code and the reason are different fields, and some failures carry
+// only one of them -- the retryable "still active" answer to sessions.delete is
+// an UNAVAILABLE with no reason at all.
+type RPCError struct {
 	Code    string
 	Message string
 	Reason  string
 }
 
-func (e *rpcError) Error() string {
+func (e *RPCError) Error() string {
 	if e.Message != "" {
 		return e.Code + ": " + e.Message
 	}
@@ -164,30 +171,46 @@ type ApprovalsSnapshot struct {
 	File   ApprovalsFile `json:"file"`
 }
 
-// --- exec.approval.requested / resolved event payloads ---
+// --- exec.approval.requested / list / resolved payloads ---
 
-// ApprovalRequested is the exec.approval.requested broadcast payload.
-type ApprovalRequested struct {
-	Kind    string `json:"approvalKind"`
-	ID      string `json:"id"`
-	Request struct {
-		Command     string `json:"command"`
-		SessionKey  string `json:"sessionKey"`
-		AgentID     string `json:"agentId"`
-		Security    string `json:"security"`
-		Ask         string `json:"ask"`
-		WarningText string `json:"warningText"`
-	} `json:"request"`
-	CreatedAtMs int64 `json:"createdAtMs"`
-	ExpiresAtMs int64 `json:"expiresAtMs"`
+// ExecApprovalRequest is the approval's own record of what it is about. It is
+// the same object in all three shapes that carry it: the requested broadcast,
+// each element of exec.approval.list, and the resolved broadcast (which echoes
+// it back).
+//
+// SessionKey is what binds an approval to a conversation, and it is the reason
+// the list -- not exec.approval.get, whose answer carries display text and no
+// session key -- is what this client reads the pending set with.
+type ExecApprovalRequest struct {
+	Command     string `json:"command"`
+	SessionKey  string `json:"sessionKey"`
+	AgentID     string `json:"agentId"`
+	Security    string `json:"security"`
+	Ask         string `json:"ask"`
+	WarningText string `json:"warningText"`
 }
 
-// ApprovalResolved is the exec.approval.resolved broadcast payload.
+// ApprovalRequested is one pending approval: the exec.approval.requested
+// broadcast payload, and the shape of each exec.approval.list element. The list
+// response is a bare array of these -- not an object wrapping one.
+type ApprovalRequested struct {
+	Kind        string              `json:"approvalKind"`
+	ID          string              `json:"id"`
+	Request     ExecApprovalRequest `json:"request"`
+	CreatedAtMs int64               `json:"createdAtMs"`
+	ExpiresAtMs int64               `json:"expiresAtMs"`
+}
+
+// ApprovalResolved is the exec.approval.resolved broadcast payload. Request is
+// the approval's original record, echoed back by the gateway, so a resolution
+// arrives with the session it belongs to -- there is no id -> session table on
+// this side for it to be looked up in.
 type ApprovalResolved struct {
-	ID         string `json:"id"`
-	Decision   string `json:"decision"` // allow-once | allow-always | deny
-	ResolvedBy string `json:"resolvedBy"`
-	TS         int64  `json:"ts"`
+	ID         string              `json:"id"`
+	Decision   string              `json:"decision"` // allow-once | allow-always | deny
+	ResolvedBy string              `json:"resolvedBy"`
+	TS         int64               `json:"ts"`
+	Request    ExecApprovalRequest `json:"request"`
 }
 
 // --- exec.approval.resolve params ---
@@ -336,4 +359,36 @@ type OptionalString struct {
 type SessionSettingsPatch struct {
 	Model          OptionalString
 	PermissionMode OptionalString
+}
+
+// --- sessions.delete params / result ---
+
+// sessionDeleteParams is the sessions.delete request body. deleteTranscript is
+// always sent, never left to the gateway's default: this is a destructive call,
+// and a remote default that changed would silently change what it destroys.
+type sessionDeleteParams struct {
+	Key              string `json:"key"`
+	DeleteTranscript bool   `json:"deleteTranscript"`
+}
+
+// PreservedSessionWorktree is a worktree sessions.delete kept behind, with the
+// reason it did. It is the honest part of the answer: deleting a session does
+// not promise the instance is indistinguishable from never having talked.
+type PreservedSessionWorktree struct {
+	ID     string `json:"id"`
+	Branch string `json:"branch"`
+	Path   string `json:"path"`
+	Reason string `json:"reason"`
+}
+
+// SessionDeleteResult is the sessions.delete response payload. A key that does
+// not exist is answered ok with deleted=false -- the protocol has no not-found
+// error for it -- which is what makes the endpoint idempotent.
+type SessionDeleteResult struct {
+	OK       bool     `json:"ok"`
+	Key      string   `json:"key"`
+	Deleted  bool     `json:"deleted"`
+	Archived []string `json:"archived"`
+	// WorktreePreserved is absent unless a worktree survived the delete.
+	WorktreePreserved *PreservedSessionWorktree `json:"worktreePreserved,omitempty"`
 }

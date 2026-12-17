@@ -14,7 +14,7 @@ import (
 
 const questionTestSession = "agent:main:conv-1"
 
-// questionTestServer builds a server whose HITL manager owns gw for user alice,
+// questionTestServer builds a server whose gateway manager owns gw for user alice,
 // with a live SSE stream open for session (mimicking a chat turn parked on a
 // question). user is the identity every request is made as.
 func questionTestServer(t *testing.T, gw *fakeGatewayClient, session string) (*Server, *httptest.ResponseRecorder) {
@@ -109,7 +109,8 @@ func TestQuestionRelayProjectsPending(t *testing.T) {
 // normalizer stamps isOther:true on every question it emits (that flag declares
 // that free text is offered alongside the options -- see
 // ask-user-tool-normalization.ts), so a record copy is not a representative
-// fixture: this one carries the flags the tool actually sets.
+// fixture: this one carries the flags the tool actually sets. The flag must
+// reach the browser, because it is what tells the card to offer the text input.
 func TestQuestionRelayProjectsRealAskUserRecord(t *testing.T) {
 	req := questionRecord("ask_1", questionTestSession)
 	req.Questions[0].IsOther = true
@@ -125,6 +126,45 @@ func TestQuestionRelayProjectsRealAskUserRecord(t *testing.T) {
 	if ev["callId"] != "ask_1" {
 		t.Errorf("event = %+v, want call_id ask_1", ev)
 	}
+	q, _ := ev["question"].(map[string]any)
+	items, _ := q["questions"].([]any)
+	if len(items) != 1 {
+		t.Fatalf("questions = %#v, want one item", q["questions"])
+	}
+	item, _ := items[0].(map[string]any)
+	if item["isOther"] != true {
+		t.Errorf("projected item = %+v, want isOther true: the flag is what offers the human free text", item)
+	}
+}
+
+// TestQuestionRelayProjectsFreeTextQuestion: a question with no options is
+// answerable as free text, so it is projected rather than dropped. The item
+// carries an empty option list, which is what the card reads as "text only".
+func TestQuestionRelayProjectsFreeTextQuestion(t *testing.T) {
+	req := questionRecord("ask_1", questionTestSession)
+	req.Questions[0].Options = nil
+
+	gw := &fakeGatewayClient{}
+	s, rec := questionTestServer(t, gw, questionTestSession)
+	s.relayQuestionRequested(req)
+
+	ev := eventOfType(sseEvents(t, rec.Body.String()), "question_pending")
+	if ev == nil {
+		t.Fatalf("a free-text question was not projected: %q", rec.Body.String())
+	}
+	q, _ := ev["question"].(map[string]any)
+	items, _ := q["questions"].([]any)
+	if len(items) != 1 {
+		t.Fatalf("questions = %#v, want one item", q["questions"])
+	}
+	item, _ := items[0].(map[string]any)
+	opts, ok := item["options"].([]any)
+	if !ok || len(opts) != 0 {
+		t.Errorf("options = %#v, want an empty option list", item["options"])
+	}
+	if item["questionId"] != "where" {
+		t.Errorf("question item = %+v", item)
+	}
 }
 
 // TestQuestionRelayDropsUnsupportedVariant: the admin connection sees every
@@ -137,9 +177,6 @@ func TestQuestionRelayDropsUnsupportedVariant(t *testing.T) {
 	}{
 		{"isSecret", func(r *ws.QuestionRecord) { r.Questions[0].IsSecret = true }},
 		{"secretStore", func(r *ws.QuestionRecord) { r.Questions[0].SecretStore = json.RawMessage(`{"name":"TOKEN"}`) }},
-		// A free-text-only question (no options) has nothing to render as
-		// buttons, and this version offers no text input.
-		{"no options", func(r *ws.QuestionRecord) { r.Questions[0].Options = nil }},
 		{"no questions", func(r *ws.QuestionRecord) { r.Questions = nil }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -201,7 +238,7 @@ func TestHandleQuestionAnswers(t *testing.T) {
 	}}
 	s, _ := questionTestServer(t, gw, questionTestSession)
 
-	rec := doReq(t, s.Handler(), http.MethodPost, "/api/v1/sessions/conv-1/question", "alice",
+	rec := doReq(t, s.Handler(), http.MethodPost, "/api/v1/sessions/conv-1/questions/answer", "alice",
 		map[string]any{"id": "ask_1", "answers": map[string][]string{"where": {"workspace"}}})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
@@ -211,14 +248,35 @@ func TestHandleQuestionAnswers(t *testing.T) {
 	}
 }
 
+// TestHandleQuestionRelaysFreeTextAnswer: the human's own text is just another
+// answer. The platform does not know the gateway's answer semantics, so it
+// relays the text verbatim rather than validating it against the offered
+// labels -- it travels as the single element of the answer list.
+func TestHandleQuestionRelaysFreeTextAnswer(t *testing.T) {
+	const typed = "under /srv/data"
+	gw := &fakeGatewayClient{questionRecords: map[string]ws.QuestionRecord{
+		"ask_1": questionRecord("ask_1", questionTestSession),
+	}}
+	s, _ := questionTestServer(t, gw, questionTestSession)
+
+	rec := doReq(t, s.Handler(), http.MethodPost, "/api/v1/sessions/conv-1/questions/answer", "alice",
+		map[string]any{"id": "ask_1", "answers": map[string][]string{"where": {typed}}})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	if len(gw.questionResolves) != 1 || gw.questionResolves[0] != "ask_1|alice|where="+typed {
+		t.Errorf("resolves = %v, want the typed answer relayed unchanged", gw.questionResolves)
+	}
+}
+
 func TestHandleQuestionCancel(t *testing.T) {
 	gw := &fakeGatewayClient{questionRecords: map[string]ws.QuestionRecord{
 		"ask_1": questionRecord("ask_1", questionTestSession),
 	}}
 	s, _ := questionTestServer(t, gw, questionTestSession)
 
-	rec := doReq(t, s.Handler(), http.MethodPost, "/api/v1/sessions/conv-1/question", "alice",
-		map[string]any{"id": "ask_1", "cancel": true})
+	rec := doReq(t, s.Handler(), http.MethodPost, "/api/v1/sessions/conv-1/questions/cancel", "alice",
+		map[string]any{"id": "ask_1"})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
 	}
@@ -230,6 +288,33 @@ func TestHandleQuestionCancel(t *testing.T) {
 	}
 }
 
+// TestHandleQuestionCancelRefusesTheAnswerBody: cancel is its own route, so its
+// body is only the id. Both superseded shapes must be refused, and the second
+// one is the one that matters: `answers` is a real field of the sibling route,
+// so a cancel that shared its body struct would accept it and settle a question
+// the caller meant to answer. Bodies are decoded strictly, which is what turns
+// each into a 400 instead.
+func TestHandleQuestionCancelRefusesTheAnswerBody(t *testing.T) {
+	for name, body := range map[string]map[string]any{
+		"the superseded cancel flag": {"id": "ask_1", "cancel": true},
+		"the answer route's body":    {"id": "ask_1", "answers": map[string][]string{"where": {"workspace"}}},
+	} {
+		gw := &fakeGatewayClient{questionRecords: map[string]ws.QuestionRecord{
+			"ask_1": questionRecord("ask_1", questionTestSession),
+		}}
+		s, _ := questionTestServer(t, gw, questionTestSession)
+
+		rec := doReq(t, s.Handler(), http.MethodPost, "/api/v1/sessions/conv-1/questions/cancel", "alice", body)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s: status = %d, want 400: %s", name, rec.Code, rec.Body.String())
+		}
+		if len(gw.questionCancels) != 0 || len(gw.questionResolves) != 0 {
+			t.Errorf("%s: a rejected body reached the gateway: cancels=%v resolves=%v",
+				name, gw.questionCancels, gw.questionResolves)
+		}
+	}
+}
+
 // TestHandleQuestionRejectsForeignSession is the guard that stops a stale card
 // for one session from resolving a question belonging to another.
 func TestHandleQuestionRejectsForeignSession(t *testing.T) {
@@ -238,7 +323,7 @@ func TestHandleQuestionRejectsForeignSession(t *testing.T) {
 	}}
 	s, _ := questionTestServer(t, gw, questionTestSession)
 
-	rec := doReq(t, s.Handler(), http.MethodPost, "/api/v1/sessions/conv-1/question", "alice",
+	rec := doReq(t, s.Handler(), http.MethodPost, "/api/v1/sessions/conv-1/questions/answer", "alice",
 		map[string]any{"id": "ask_1", "answers": map[string][]string{"where": {"workspace"}}})
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("status = %d, want 404: %s", rec.Code, rec.Body.String())
@@ -260,7 +345,7 @@ func TestHandleQuestionRejectsNotPendingOrExpired(t *testing.T) {
 	s, _ := questionTestServer(t, gw, questionTestSession)
 
 	for id, scenario := range map[string]string{"ask_1": "expired", "ask_2": "already answered"} {
-		rec := doReq(t, s.Handler(), http.MethodPost, "/api/v1/sessions/conv-1/question", "alice",
+		rec := doReq(t, s.Handler(), http.MethodPost, "/api/v1/sessions/conv-1/questions/answer", "alice",
 			map[string]any{"id": id, "answers": map[string][]string{"where": {"workspace"}}})
 		if rec.Code != http.StatusConflict {
 			t.Errorf("%s (%s): status = %d, want 409: %s", id, scenario, rec.Code, rec.Body.String())
@@ -279,12 +364,12 @@ func TestHandleQuestionBadRequests(t *testing.T) {
 
 	cases := map[string]map[string]any{
 		"missing id":            {"answers": map[string][]string{"where": {"workspace"}}},
-		"answers and cancel":    {"id": "ask_1", "cancel": true, "answers": map[string][]string{"where": {"workspace"}}},
+		"unknown field":         {"id": "ask_1", "cancel": true, "answers": map[string][]string{"where": {"workspace"}}},
 		"neither answers":       {"id": "ask_1"},
 		"answers with no entry": {"id": "ask_1", "answers": map[string][]string{}},
 	}
 	for name, body := range cases {
-		rec := doReq(t, s.Handler(), http.MethodPost, "/api/v1/sessions/conv-1/question", "alice", body)
+		rec := doReq(t, s.Handler(), http.MethodPost, "/api/v1/sessions/conv-1/questions/answer", "alice", body)
 		if rec.Code != http.StatusBadRequest {
 			t.Errorf("%s: status = %d, want 400: %s", name, rec.Code, rec.Body.String())
 		}
@@ -301,7 +386,7 @@ func TestHandleQuestionWithoutChannel(t *testing.T) {
 	s, _ := questionTestServer(t, gw, questionTestSession)
 	delete(s.gatewayConns.conns, "alice")
 
-	rec := doReq(t, s.Handler(), http.MethodPost, "/api/v1/sessions/conv-1/question", "alice",
+	rec := doReq(t, s.Handler(), http.MethodPost, "/api/v1/sessions/conv-1/questions/answer", "alice",
 		map[string]any{"id": "ask_1", "answers": map[string][]string{"where": {"workspace"}}})
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want 503: %s", rec.Code, rec.Body.String())
@@ -319,14 +404,14 @@ func TestHandleQuestionDuringPairingReportsUnavailable(t *testing.T) {
 	s, _ := questionTestServer(t, gw, questionTestSession)
 	gw.setConnected(false) // registered, handshake still in flight
 
-	rec := doReq(t, s.Handler(), http.MethodPost, "/api/v1/sessions/conv-1/question", "alice",
+	rec := doReq(t, s.Handler(), http.MethodPost, "/api/v1/sessions/conv-1/questions/answer", "alice",
 		map[string]any{"id": "ask_1", "answers": map[string][]string{"where": {"workspace"}}})
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want 503: %s", rec.Code, rec.Body.String())
 	}
-	pending := doReq(t, s.Handler(), http.MethodGet, "/api/v1/sessions/conv-1/question/pending", "alice", nil)
-	if pending.Code != http.StatusNotFound {
-		t.Fatalf("pending status = %d, want 404: %s", pending.Code, pending.Body.String())
+	pending := doReq(t, s.Handler(), http.MethodGet, "/api/v1/sessions/conv-1/questions", "alice", nil)
+	if pending.Code != http.StatusOK || !strings.Contains(pending.Body.String(), `"questions":[]`) {
+		t.Fatalf("pending status = %d body = %s, want 200 with an empty set", pending.Code, pending.Body.String())
 	}
 }
 
@@ -344,7 +429,7 @@ func TestHandlePendingQuestion(t *testing.T) {
 	}}
 	s, _ := questionTestServer(t, gw, questionTestSession)
 
-	rec := doReq(t, s.Handler(), http.MethodGet, "/api/v1/sessions/conv-1/question/pending", "alice", nil)
+	rec := doReq(t, s.Handler(), http.MethodGet, "/api/v1/sessions/conv-1/questions", "alice", nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
 	}
@@ -368,26 +453,29 @@ func TestHandlePendingQuestion(t *testing.T) {
 	}
 }
 
-// TestHandlePendingQuestionNoPending: a session with nothing open reports 404,
-// which is what the browser uses to decide whether to render a card.
+// TestHandlePendingQuestionNoPending: a session with nothing open reports 200
+// with an empty collection, which is what the browser uses to decide whether to
+// render a card. An empty set is not a 404 -- the collection exists and is
+// empty, and the 502 it sits beside must keep meaning "the gateway could not be
+// asked".
 func TestHandlePendingQuestionNoPending(t *testing.T) {
 	gw := &fakeGatewayClient{pendingQuestions: []ws.QuestionRecord{
 		questionRecord("ask_1", "agent:main:other-session"),
 	}}
 	s, _ := questionTestServer(t, gw, questionTestSession)
-	rec := doReq(t, s.Handler(), http.MethodGet, "/api/v1/sessions/conv-1/question/pending", "alice", nil)
-	if rec.Code != http.StatusNotFound {
-		t.Fatalf("status = %d, want 404: %s", rec.Code, rec.Body.String())
+	rec := doReq(t, s.Handler(), http.MethodGet, "/api/v1/sessions/conv-1/questions", "alice", nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"questions":[]`) {
+		t.Fatalf("status = %d body = %s, want 200 with an empty set", rec.Code, rec.Body.String())
 	}
 }
 
 func TestHandleQuestionRoutePrecedence(t *testing.T) {
 	gw := &fakeGatewayClient{pendingQuestions: nil}
 	s, _ := questionTestServer(t, gw, questionTestSession)
-	// /question/pending must not be swallowed by the /question route.
-	rec := doReq(t, s.Handler(), http.MethodGet, "/api/v1/sessions/conv-1/question/pending", "alice", nil)
+	// /questions must not be swallowed by the /question route.
+	rec := doReq(t, s.Handler(), http.MethodGet, "/api/v1/sessions/conv-1/questions", "alice", nil)
 	if rec.Code == http.StatusMethodNotAllowed {
-		t.Fatalf("GET .../question/pending was routed to the answer handler: %s", rec.Body.String())
+		t.Fatalf("GET .../questions was routed to the answer handler: %s", rec.Body.String())
 	}
 }
 

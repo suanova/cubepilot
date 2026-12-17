@@ -45,12 +45,13 @@ var pairRetryDelay = 1500 * time.Millisecond
 // paired, so it skips conn()'s 30s pairing retry budget.
 const channelProbeTimeout = 3 * time.Second
 
-// gatewayClient is the subset of the gateway-protocol WS client the HITL glue
-// depends on, so tests can substitute a fake.
+// gatewayClient is the subset of the gateway-protocol WS client the gateway
+// channel depends on, so tests can substitute a fake.
 type gatewayClient interface {
 	Connected() bool
 	Connect(ctx context.Context) error
 	OnApprovalRequested(f func(ws.ApprovalRequested))
+	OnApprovalResolved(f func(ws.ApprovalResolved))
 	OnQuestionRequested(f func(ws.QuestionRecord))
 	OnQuestionResolved(f func(ws.QuestionResolved))
 	OnEvent(f func(evName string, payload []byte))
@@ -62,6 +63,7 @@ type gatewayClient interface {
 	PatchSessionSettings(ctx context.Context, sessionKey string, patch ws.SessionSettingsPatch) error
 	GetApprovalsPolicy(ctx context.Context) (*ws.ApprovalsSnapshot, error)
 	SetApprovalsPolicy(ctx context.Context, file ws.ApprovalsFile, baseHash string) (*ws.ApprovalsSnapshot, error)
+	ListApprovals(ctx context.Context) ([]ws.ApprovalRequested, error)
 	ResolveApproval(ctx context.Context, id, decision string) error
 	ResolveQuestion(ctx context.Context, id string, answers map[string][]string, resolvedBy string) error
 	CancelQuestion(ctx context.Context, id, resolvedBy string) error
@@ -70,13 +72,15 @@ type gatewayClient interface {
 	AbortChat(ctx context.Context, sessionKey, runID string) (bool, error)
 	SessionBusy(ctx context.Context, sessionKey string) (bool, error)
 	SessionInFlightRun(ctx context.Context, sessionKey string) (string, bool, error)
+	DeleteSession(ctx context.Context, sessionKey string) (ws.SessionDeleteResult, error)
 	Close()
 }
 
-// openClawLiveRunner adapts the user-scoped WS/HITL manager to CubePilot's
-// runtime-neutral interactive-turn contract. PreTurn is deliberately inside
-// this adapter: confirmation setup is part of running an interactive turn, not
-// a responsibility every HTTP handler or future runtime must know about.
+// openClawLiveRunner adapts the user-scoped gateway connection manager to
+// CubePilot's runtime-neutral interactive-turn contract. PreTurn is deliberately
+// inside this adapter: confirmation setup is part of running an interactive
+// turn, not a responsibility every HTTP handler or future runtime must know
+// about.
 type openClawLiveRunner struct {
 	manager *gatewayConns
 	user    string
@@ -95,19 +99,27 @@ func (r *openClawLiveRunner) RunLiveTurn(ctx context.Context, sessionKey string,
 	return r.manager.RunLiveTurn(ctx, r.user, sessionKey, params.Message, params.Model, guarded, emit)
 }
 
-// gatewayConns owns the per-user approval connections (issue #20). It is inert
-// until the API is configured with a device master key (see ConfigureGateway);
-// with no device, approvalPolicy stays declarative and chat is unchanged.
+// gatewayConns owns the per-user gateway connections (issue #20). One
+// connection per user carries everything addressed to that user's instance:
+// live chat turns, write approvals, ask-user questions and aborts. It is built
+// by ConfigureGateway once the API has a device root key; without a manager the
+// API has no channel at all, which StartGatewayChannel treats as fatal.
 type gatewayConns struct {
 	mgr       *instances.Manager
 	token     string
-	masterKey []byte
+	rootKey   []byte
 	newClient func(url string, dev *ws.Device) gatewayClient
 	logf      func(format string, args ...any)
 
 	// bridge is set by the server so a gateway approval can reach the
 	// ApprovalService (which resolves Portal decisions and injects SSE).
 	bridge func(user string, ev ws.ApprovalRequested)
+
+	// approvalResolved is set by the server so an approval the gateway ends by
+	// itself -- expiry, or a run aborted or lost gateway-side -- drops the
+	// platform's record of it. Without it the record outlives the approval and
+	// reload recovery resurrects a card that cannot be answered.
+	approvalResolved func(user string, ev ws.ApprovalResolved)
 
 	// questionRequested / questionResolved are set by the server so gateway
 	// question broadcasts reach the parked turn's SSE stream (issue #161).
@@ -132,8 +144,9 @@ type gatewayConns struct {
 	connecting map[string]chan struct{}
 	revPol     map[string]string // user -> applied policy revision
 
-	liveMu sync.Mutex
-	live   map[string]*liveTurn // sessionKey -> active live-tool turn (issue #130)
+	liveMu     sync.Mutex
+	live       map[string]*liveTurn // sessionKey -> active live-tool turn (issue #130)
+	nextTurnID uint64               // guarded by liveMu; identifies a turn across gateway waits
 }
 
 type userGatewayConn struct {
@@ -150,16 +163,17 @@ type userGatewayConn struct {
 	connected bool
 }
 
-// ConfigureGateway builds the manager, or returns nil (HITL disabled) when no
-// master key is provided.
-func ConfigureGateway(mgr *instances.Manager, token string, masterKey []byte, logf func(string, ...any)) *gatewayConns {
-	if mgr == nil || len(masterKey) == 0 || token == "" {
+// ConfigureGateway builds the manager, or returns nil when the API is missing
+// something it cannot serve turns without (no instance manager, no device root
+// key, no gateway token) -- StartGatewayChannel turns that into a fatal error.
+func ConfigureGateway(mgr *instances.Manager, token string, rootKey []byte, logf func(string, ...any)) *gatewayConns {
+	if mgr == nil || len(rootKey) == 0 || token == "" {
 		return nil
 	}
 	m := &gatewayConns{
 		mgr:        mgr,
 		token:      token,
-		masterKey:  masterKey,
+		rootKey:    rootKey,
 		logf:       logf,
 		conns:      map[string]*userGatewayConn{},
 		connecting: map[string]chan struct{}{},
@@ -196,10 +210,10 @@ func (m *gatewayConns) sayf(format string, args ...any) {
 	}
 }
 
-// deviceFor derives the deterministic per-user device identity from the master
-// key (sha512(masterKey | user) as the Ed25519 seed).
+// deviceFor derives the deterministic per-user device identity from the root
+// key (sha512(rootKey | user) as the Ed25519 seed).
 func (m *gatewayConns) deviceFor(user string) *ws.Device {
-	sum := sha512.Sum512(append(append([]byte{}, m.masterKey...), []byte("|"+user)...))
+	sum := sha512.Sum512(append(append([]byte{}, m.rootKey...), []byte("|"+user)...))
 	seed := sum[:ed25519.SeedSize]
 	return mustDevice(ed25519.NewKeyFromSeed(seed))
 }
@@ -213,7 +227,7 @@ func (m *gatewayConns) DevicePublicKeyFor(user string) string {
 func mustDevice(priv ed25519.PrivateKey) *ws.Device {
 	dev, err := ws.NewDevice(priv.Public().(ed25519.PublicKey), priv)
 	if err != nil {
-		panic(fmt.Sprintf("hitl device: %v", err)) // unreachable for a valid key
+		panic(fmt.Sprintf("gateway device: %v", err)) // unreachable for a valid key
 	}
 	return dev
 }
@@ -271,6 +285,15 @@ func (m *gatewayConns) conn(ctx context.Context, user string) (gatewayClient, er
 		}
 		if m.bridge != nil {
 			m.bridge(user, ev)
+		}
+	})
+	// An approval the gateway resolved on its own: drop the platform's record so
+	// it cannot resurface as a card on reload. Registered alongside the requested
+	// hook and for the same reason -- both are broadcast, so a connection that is
+	// not listening at the moment an approval ends misses it for good.
+	gw.OnApprovalResolved(func(ev ws.ApprovalResolved) {
+		if m.approvalResolved != nil {
+			m.approvalResolved(user, ev)
 		}
 	})
 	// Asker questions (issue #161): a question the agent is blocked on is
@@ -336,7 +359,7 @@ func (m *gatewayConns) conn(ctx context.Context, user string) (gatewayClient, er
 			return gw, ctx.Err()
 		}
 	}
-	return gw, fmt.Errorf("hitl connect %s: %w", user, connectErr)
+	return gw, fmt.Errorf("gateway connect %s: %w", user, connectErr)
 }
 
 // gatewayConnected reports whether this process has a gateway channel for the
@@ -409,4 +432,22 @@ func (m *gatewayConns) liveConn(user string) (gatewayClient, bool) {
 		return nil, false
 	}
 	return c.gw, true
+}
+
+// DeleteSession removes the session and its transcript on the user's gateway
+// connection, so the next turn under the same key starts a fresh conversation.
+//
+// It uses the user's existing connection rather than dialing one, like the
+// question endpoints and the abort, and for the same reason: a delete is issued
+// on behalf of a client that has been talking to this session, so a missing
+// connection is genuinely "no channel" rather than a reason to open one -- and
+// opening one can trigger a device pairing, which a button press must not do as
+// a side effect. The missing channel is reported as errNoGatewayChannel so the
+// handler answers 503 rather than blaming the gateway round trip.
+func (m *gatewayConns) DeleteSession(ctx context.Context, user, sessionKey string) (ws.SessionDeleteResult, error) {
+	gw, ok := m.liveConn(user)
+	if !ok {
+		return ws.SessionDeleteResult{}, fmt.Errorf("session delete %q: %w", sessionKey, errNoGatewayChannel)
+	}
+	return gw.DeleteSession(ctx, sessionKey)
 }

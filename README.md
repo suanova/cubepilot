@@ -1,8 +1,7 @@
 # CubePilot
 
 CubePilot is the intelligent assistant of the CubeStack platform. It implements
-the two core capabilities described in the module design document (extension
-points E1/E2, FR-M2/M3):
+the two core capabilities described in the module design document:
 
 1. **Per-user agent instance lifecycle (K8s Pod)** -- the Instance Manager
    controller provisions and self-heals per-user OpenClaw Pods through the
@@ -33,7 +32,10 @@ browser (host) -- kubectl port-forward --- inside the kind cluster:
 - Skill catalog = OpenClaw **Skills** (`internal/skill/skills/*/SKILL.md`,
   embedded in the API, which seeds them as Skill CRs; the in-Pod supervisor
   renders the instance's enabled subset into its workspace) plus
-  `workspace/SOUL.md` / `AGENTS.md`, baked into the agent image.
+  `workspace/SOUL.md` (the agent's tone file, baked into the agent image). The
+  platform persona and the resolved per-instance instructions travel in the
+  AGENTS.md managed block, which the supervisor renders into the instance
+  workspace.
 - Interactive chat runs over OpenClaw's **gateway WebSocket protocol**
   (`ws://agent-<user>:18789/gateway`): one session message stream carries
   assistant text, tool activity, write approvals and ask-user questions, and
@@ -70,7 +72,7 @@ internal/supervisor     in-Pod sidecar: pulls resolved config, renders
 internal/runner         scheduled-task turn runner (operator -> gateway HTTP)
 web/                    Portal SPA -- React 19 + TypeScript + Vite (independent
                         component; nginx serves it and proxies /api)
-workspace/              SOUL.md / AGENTS.md
+workspace/              SOUL.md (AGENTS.md is rendered by the supervisor)
 config/crd/bases        generated CRD manifests
 deploy/                 images Dockerfiles + charts/cubepilot-chart Helm chart + kubeconfig template
 scripts/setup.sh        one-shot deployment (build -> kind -> helm install)
@@ -103,23 +105,86 @@ the four images plus the Helm chart (as an OCI artifact) into
 
 | Trigger | Images | Helm chart (OCI) |
 |---|---|---|
-| push to `main` | `.../cubepilot-{openclaw,operator,api,web}:latest` | `oci://harbor.isuanova.com/suanova/cubepilot-chart:<chartVersion>-latest` (rolling dev artifact) |
-| tag `vX.Y.Z` | `...:X.Y.Z` | `oci://harbor.isuanova.com/suanova/cubepilot-chart:X.Y.Z` |
-| `workflow_dispatch` (input `tag`) | `...:<tag>` | `oci://harbor.isuanova.com/suanova/cubepilot-chart:<tag>` |
+| push to `main` | `.../cubepilot-{openclaw,operator,api,web}:sha-<7>`, plus `latest` pointing at it | two tags: `<chartVersion>-sha<7>` (what the release lock pins) and `<chartVersion>-latest` (what an open-source install uses), both appVersion `latest` |
+| push to `release-*` | `...:sha-<7>`, never moves `latest` | `<chartVersion>-sha<7>`, appVersion `latest` (what a point release is built from) |
+| tag `vX.Y.Z` | `...:vX.Y.Z` | `oci://harbor.isuanova.com/suanova/cubepilot-chart:X.Y.Z`, appVersion `vX.Y.Z` |
+| `workflow_dispatch` (input `tag`) | `...:v<tag>` | `oci://harbor.isuanova.com/suanova/cubepilot-chart:<tag>`, appVersion `v<tag>` |
 
-The chart's default image tags are `:latest` (tracking main builds); pin a
-specific release with `--set operator.image=...,api.image=...,web.image=...,agents.image=...`
-or your own values file. Install a published chart with:
+A tag push must be `vX.Y.Z` or `vX.Y.Z-<prerelease>`: the workflow triggers on
+`v*` tags, so a tag pushed without the prefix starts no run at all. The version
+is validated as semver before the build, so a malformed tag publishes nothing.
+
+Two shapes are refused on purpose, though both are valid semver: `*-latest`
+and `*-sha<7hex>`. Those are the chart tags main publishes, so a release named
+like one of them would push over that channel.
+
+Publishing artifacts is all the workflow does. The GitHub Release itself is
+created by hand from the UI, which is also where the tag gets cut.
+
+Every image in the chart is a repository + tag pair, and an empty `tag` resolves
+to the chart's `appVersion`. Installing a published release therefore pulls the
+images released with it, with no overrides:
 
 ```bash
-helm install cubepilot oci://harbor.isuanova.com/suanova/cubepilot-chart --version 0.1.0
+helm install cubepilot oci://harbor.isuanova.com/suanova/cubepilot-chart --version <version>
 ```
+
+The rolling chart published from `main` works the same way: it is packaged with
+`appVersion: latest`, and every main push moves `latest` to the images it built.
+Point any component elsewhere by overriding either half, e.g.
+`--set operator.image.tag=v1.2.3`.
 
 The workflow needs the GitHub variable `CI_BOT_NAME` (Harbor username) and
 secret `CI_BOT_PASSWORD` (Harbor password/token), ideally a Harbor bot account
 with push rights on the `suanova` project.
-The Harbor `suanova` project must allow tag overwrites so the rolling
-`latest` / `-latest` artifacts can be re-pushed on every main push.
+The Harbor `suanova` project must allow tag overwrites: a re-run of the same
+commit re-pushes its `sha-<7>` tag, and main (like the 2.0 line) keeps moving
+the rolling `latest` / `<version>-latest` artifacts on every push.
+
+### Comment-driven agent and cherry-pick
+
+Maintainers with write access can trigger repository automation from a PR or
+issue conversation comment (a comment on a review does not trigger the
+workflow):
+
+```
+/cherrypick release-2.0
+/cherry-pick "release-2.0" "release-2.1"
+@suanova-bot why is CI failing?
+@suanova-bot finish the follow up described in the PR description
+```
+
+- `/cherrypick` and its `/cherry-pick` alias cherry-pick a `main` PR onto
+  existing target branches (quotes around branch names are accepted; separate
+  several targets with spaces). The cherry-pick keeps `-x` and opens a PR
+  against each target; nothing is merged automatically. Repeating the command
+  does not open a duplicate PR.
+- Commenting `/cherrypick` on an open PR queues the request: the workflow
+  replies that it is queued and runs the cherry-pick automatically when the PR
+  is merged (after revalidating permissions and target branches). A queued
+  request on a PR that is closed without merging is not executed.
+- If a cherry-pick hits a conflict, the workflow replays it in a worktree and
+  runs the coding agent to resolve the conflict. The resolved cherry-pick is
+  pushed to the bot branch and opened as a draft PR with a warning comment;
+  when LLM configuration is missing or resolution fails, conflicting files are
+  reported on the source PR and nothing is pushed.
+- `@suanova-bot <instruction>` runs the general agent. It can reply in-thread
+  for questions, ask for clarification, or make code changes on a fresh branch
+  and open a draft PR. It never pushes to `main`, release branches, or the
+  source PR branch, and never merges.
+- Agent-driven changes are reviewed like normal PRs. The agent has no GitHub
+  token; the workflow performs all pushes and PR/comment writes after
+  validating the result, and refuses to push possible secrets or remaining
+  conflict markers.
+
+Configuration for the agent (repo variables and secrets; no default model):
+`AGENT_LLM_BASE_URL` (must be an Anthropic-compatible endpoint), `AGENT_LLM_MODEL`,
+and secret `AGENT_LLM_API_KEY`. Without LLM
+configuration, conflict-free cherry-picks still work, mentions are rejected
+with an explanatory reply, and cherry-pick conflicts fall back to reporting the
+conflicting files. The bot App holds `workflows: write` and the workflow requests
+`permission-workflows: write`, so cherry-picks that add or modify files under
+`.github/workflows/` can be pushed.
 
 ## Run
 
@@ -152,13 +217,16 @@ the manifests in `deploy/charts/cubepilot-chart/crds/`). The `agent-kubeconfig`
 Secret is rendered by the chart; `scripts/setup.sh` seeds the `cubepilot-llm`
 apiKey Secret; the `openclaw-config` Secret (gateway token + rendered
 `openclaw.json`) is generated by the operator. The bundled web Portal is
-gated by `web.enabled` (default true); install with `--set web.enabled=false`
-to run operator + api without the Portal (e.g. when another UI, such as the
-CubeStack unified UI, talks to the cubepilot API). One `imagePullPolicy` value
-covers every image, agent Pods included: it defaults to `IfNotPresent` (the
-kind flow side-loads the images it builds rather than pushing them), and an
-install that tracks the rolling `:latest` builds published from main sets
-`--set imagePullPolicy=Always` so nodes pick up each new build.
+gated by `web.enabled`, off by default: a plain `helm install` brings up
+operator + api only, and `--set web.enabled=true` adds the Portal plus the
+`cubepilot` Service it is reached through (`scripts/setup.sh` turns it on for
+the kind flow; a platform with its own UI talks to the API instead). One
+`imagePullPolicy` value covers every image, agent Pods included: it defaults to
+`IfNotPresent` (the kind flow side-loads the images it builds rather than
+pushing them). A main build is immutable per commit, so the default is enough:
+picking up a newer one means changing the tag. Only an install that tracks a
+moving tag -- `latest`, or a release tag being re-pushed -- needs
+`--set imagePullPolicy=Always`.
 
 > Upgrading an install that predates the chart-rendered Secret: older
 > `scripts/setup.sh` runs created `agent-kubeconfig` out-of-band, so Helm does
@@ -249,9 +317,61 @@ selectable -- no hand-edited Secret. When no model is configured, the
 `AgentInstance` status shows `ModelConfigured=False` and the Portal nudges you
 to Agent Config.
 
-The first message cold-starts the `agent-admin` Pod (the Portal shows the
-assistant as thinking while it waits for the gateway to become ready), then
-streams tool calls and the answer back.
+The first message provisions the instance if the user has none yet -- the Portal
+shows the assistant as thinking while the identity is minted and the gateway
+becomes ready -- then streams tool calls and the answer back.
+
+## Uninstall
+
+`make undeploy` is two commands:
+
+```bash
+kubectl -n cubepilot delete agentinstance --all --wait=true --ignore-not-found
+helm uninstall cubepilot -n cubepilot --ignore-not-found
+```
+
+The first one is the revocation. An `AgentInstance` carries a finalizer that
+revokes its owner's identity when their last live instance goes, so the delete
+returns only once the ServiceAccount, its Secrets and the bindings are gone.
+That is what makes the second command safe: the identity is minted by the
+operator, so `helm uninstall` alone leaves it behind -- and a leftover binding is
+worse than clutter, because its subject is namespace-qualified and the next
+install finds it under the name it computes and trusts a binding that grants its
+assistant nothing. Deleting the ServiceAccount is also what revokes the token:
+the API server authenticates a service-account token by looking the
+ServiceAccount up.
+
+Two consequences worth knowing. The finalizer needs the operator: with it not
+running, deleting an instance (or its namespace) waits, and the way out is to
+start the operator or clear the finalizer by hand. And the instances take their
+Pods and workspace PVCs with them, so this removes the assistant's data too.
+
+The platform creates no instance of its own. A user gets an assistant when the
+Portal (Agent Config) or the API creates one -- the first message does that too,
+and that first start takes about a minute, most of it the API server filling in
+the credential. Credentials exist only while the user has an instance: the
+operator mints them for the owner of an instance and revokes them when that
+user's last instance is gone, which is what the delete above does to every user
+at once.
+
+Deleting an AgentInstance is enough to be rid of that assistant's own objects --
+its Pod, Service and workspace PVC hang off it by owner reference, so the
+garbage collector reclaims them. That is also how you remove one user's
+workspace: delete their instance.
+
+`helm uninstall` on its own (without the steps above) is not a teardown: it
+removes the chart's objects and nothing more. If that happens, the next install
+revokes whatever bindings belong to another namespace, and the per-user
+ServiceAccount it cannot see -- its own namespace's leftovers -- is cleaned by
+the next `make undeploy` or by `kubectl delete namespace`.
+
+## Configuration the platform owns
+
+The operator keeps one object in its namespace that an admin edits directly,
+because the chart cannot own it without reverting the edit on the next upgrade:
+
+- the builtin `AgentTemplate` -- the platform default LLM endpoints and models
+  the Portal writes to.
 
 ## End-to-end tests & CI
 
@@ -264,7 +384,7 @@ the api `/healthz`, and the Portal HTML.
 # Deploy path only (placeholder apiKey is fine):
 CUBEPILOT_LLM_APIKEY='sk-placeholder' scripts/e2e.sh
 
-# Full conversational e2e (needs a real apiKey; drives POST /api/v1/messages
+# Full conversational e2e (needs a real apiKey; drives POST /api/v1/sessions/{key}/messages
 # over SSE and cold-starts a per-user agent Pod):
 CUBEPILOT_LLM_APIKEY='sk-real' CUBEPILOT_E2E_CHAT=1 scripts/e2e.sh
 ```
@@ -288,19 +408,19 @@ Publishing the images/chart to the registry is handled separately by the
 | Conversational loop | Ask "which Pods are abnormal?" | SSE emits `message_start -> agent_thinking -> tool_call(exec kubectl) -> message_delta -> message_done`, ending with a natural-language summary of real kind Pod state |
 | Cold start | First message | `kubectl -n cubepilot get pods` shows `agent-admin` |
 | Resident self-heal / memory | Delete the Pod manually, send a message | The controller rebuilds the Pod; session and memory persist (PVC) |
-| User isolation | Deploy a second user (`--set 'agents.users=admin\,li.ming'`), then request with `X-CubePilot-User: li.ming` | Separate Pod/PVC per user |
+| User isolation | Create an instance for a second user (`kubectl apply` an `AgentInstance` with `spec.owner: li.ming`, or the Portal), then request with `X-CubePilot-User: li.ming` | Separate Pod/PVC per user |
 | Inspection | Portal -> scheduled tasks -> run now | Severity-graded node/Pod report (the TaskRun's report) |
 
-## Current simplifications (phase-one boundaries)
+## Current simplifications
 
 - The assistant service and the instance-manager controllers run in one
-  process; the production shape separates them (design doc §9).
+  process; the production shape separates them.
 - `agent-*` Pods share one ServiceAccount with a broad ClusterRole (production
-  target: per-user minimal RBAC, FR-M3-001).
+  target: per-user minimal RBAC).
 - The capability catalog is baked into the image (production target: ConfigMap
-  mounting for "takes effect immediately", FR-M2-005).
-- Not yet implemented: HITL confirmation (`confirm_*`), audit DB (M5), RAG,
-  and multi-tenant auth -- scheduled for phases two/three.
+  mounting for "takes effect immediately").
+- Not yet implemented: HITL confirmation (`confirm_*`), the audit DB, RAG,
+  and multi-tenant auth -- scheduled for later releases.
 - `tool_result` events do not appear separately in the stream (OpenClaw's agent
   loop executes tools server-side); tool outcomes are reflected in the final
   answer text, and the full tool blocks are available in session history.

@@ -44,10 +44,35 @@ func (c *Client) SetApprovalsPolicy(ctx context.Context, file ApprovalsFile, bas
 }
 
 // ResolveApproval resolves a pending exec approval (exec.approval.resolve).
-// decision is allow-once or deny.
+// decision is allow-once or deny. The id names the approval, never the session:
+// one session can hold several pending approvals and each is answered on its own.
 func (c *Client) ResolveApproval(ctx context.Context, id, decision string) error {
 	_, err := c.Call(ctx, "exec.approval.resolve", approvalResolveParams{ID: id, Decision: decision})
 	return err
+}
+
+// ListApprovals returns the pending exec approvals this connection may see
+// (exec.approval.list). It takes no arguments and answers with a bare array.
+//
+// This is the authoritative "what is pending" read. It is deliberately not
+// backed by any copy the platform keeps: the platform's maps are process-local,
+// so a restart would lose approvals the gateway still holds -- and a decision
+// looked up in such a copy is a decision that settles whatever the copy pointed
+// at rather than the approval the human clicked.
+//
+// The gateway filters by what this client is allowed to see, so the caller does
+// not filter by owner; it does filter by session, since one user's gateway holds
+// approvals for every conversation of theirs.
+func (c *Client) ListApprovals(ctx context.Context) ([]ApprovalRequested, error) {
+	raw, err := c.Call(ctx, "exec.approval.list", struct{}{})
+	if err != nil {
+		return nil, err
+	}
+	var out []ApprovalRequested
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("decode exec.approval.list: %w", err)
+	}
+	return out, nil
 }
 
 // ResolveQuestion answers a pending question (question.resolve). answers maps
@@ -126,33 +151,79 @@ func (c *Client) AbortChat(ctx context.Context, sessionKey, runID string) (bool,
 	return out.Aborted, nil
 }
 
-type chatHistoryParams struct {
+// sessionRunStatusParams is the chat.history request this client sends: a
+// session key and an explicit message cap.
+//
+// It is deliberately the narrowest shape the method accepts. There is no field
+// to carry a cursor, an offset or a char budget, because nothing here reads the
+// transcript and every one of those would enable a larger one. The cap is not
+// caller-settable either -- the type is unexported and its only construction
+// site sets it to sessionRunStatusLimit -- so a future caller cannot ask this
+// read for more history than it needs, only for the status it returns.
+type sessionRunStatusParams struct {
 	SessionKey string `json:"sessionKey"`
+	// Limit caps the transcript the response carries, in messages. The answer
+	// this client reads out of chat.history -- inFlightRun -- is a run
+	// descriptor computed from the gateway's run state, not a slice of the
+	// transcript, so asking for the transcript is pure cost: the whole
+	// conversation travels in one frame (bounded only by the gateway's 6 MiB
+	// history cap) purely to have a few hundred bytes looked at. One message is
+	// the least the gateway accepts (the schema's minimum is 1) and keeps the
+	// frame at transcript-independent size, which is what makes this read safe
+	// on a session of any length.
+	Limit int `json:"limit"`
 }
 
-// chatHistoryResult is the subset of chat.history's delta result this client
-// reads. The delta payload also carries messages and a deltaCursor that a future
-// stream re-attach would use; nothing here consumes them, and the gateway's
-// "reset" shape simply has no inFlightRun.
-type chatHistoryResult struct {
+// sessionRunStatusResult is the subset of chat.history's answer this client
+// reads. The payload also carries the transcript, session metadata and a
+// deltaCursor that a future stream re-attach would use; none of them are
+// declared here, so they are decoded away rather than handed to a caller. The
+// gateway's "reset" shape simply has no inFlightRun.
+type sessionRunStatusResult struct {
 	InFlightRun json.RawMessage `json:"inFlightRun"`
 }
 
-// sessionHistory reads the session's history projection (chat.history).
-func (c *Client) sessionHistory(ctx context.Context, sessionKey string) (chatHistoryResult, error) {
-	raw, err := c.Call(ctx, "chat.history", chatHistoryParams{SessionKey: sessionKey})
+// sessionRunStatusLimit is the value sessionRunStatusParams.Limit is always set
+// to. A named constant rather than a literal because the read depends on the
+// request staying transcript-independent, not on the number being 1 in
+// particular.
+const sessionRunStatusLimit = 1
+
+// sessionRunStatus asks whether the session has a run in flight, and returns
+// that run's descriptor. It is the only thing this client reads chat.history
+// for.
+//
+// It is named and shaped for the question it answers rather than for the RPC it
+// uses, because the RPC is a transcript projection and the difference is
+// load-bearing. chat.history with no limit answers with the whole conversation
+// in a single frame -- 126 KB for a 48-message session in the field -- against
+// coder/websocket's 32 KiB default read limit, so a status check large enough to
+// kill the connection took down whatever turn the same per-user connection was
+// driving. Two things keep that from coming back: the request caps the
+// transcript (sessionRunStatusLimit), and this function returns only the run
+// descriptor, so there is no transcript here for a later caller to reach for. A
+// reader that wants history wants a different call (see the HTTP history
+// surface), not this one widened.
+//
+// A caller must not treat the returned descriptor as opaque: hasInFlightRun
+// reads presence, and SessionInFlightRun reads the run id out of it.
+func (c *Client) sessionRunStatus(ctx context.Context, sessionKey string) (sessionRunStatusResult, error) {
+	raw, err := c.Call(ctx, "chat.history", sessionRunStatusParams{
+		SessionKey: sessionKey,
+		Limit:      sessionRunStatusLimit,
+	})
 	if err != nil {
-		return chatHistoryResult{}, fmt.Errorf("chat.history %q: %w", sessionKey, err)
+		return sessionRunStatusResult{}, fmt.Errorf("chat.history %q: %w", sessionKey, err)
 	}
-	var out chatHistoryResult
+	var out sessionRunStatusResult
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return chatHistoryResult{}, fmt.Errorf("decode chat.history: %w", err)
+		return sessionRunStatusResult{}, fmt.Errorf("decode chat.history: %w", err)
 	}
 	return out, nil
 }
 
-// hasInFlightRun reports whether chat.history described a run at all: the field
-// is absent (or explicitly null) when the session is idle.
+// hasInFlightRun reports whether the run descriptor describes a run at all: the
+// field is absent (or explicitly null) when the session is idle.
 func hasInFlightRun(raw json.RawMessage) bool {
 	trimmed := strings.TrimSpace(string(raw))
 	return trimmed != "" && trimmed != "null"
@@ -163,7 +234,7 @@ func hasInFlightRun(raw json.RawMessage) bool {
 // whether a browser is attached, which is false after a reload while the run is
 // still going.
 func (c *Client) SessionBusy(ctx context.Context, sessionKey string) (bool, error) {
-	out, err := c.sessionHistory(ctx, sessionKey)
+	out, err := c.sessionRunStatus(ctx, sessionKey)
 	if err != nil {
 		return false, err
 	}
@@ -179,14 +250,14 @@ func (c *Client) SessionBusy(ctx context.Context, sessionKey string) (bool, erro
 // never learns it, but on the reload-takeover path the server has lost its own
 // copy too -- releaseLive dropped the local turn when the request driving it
 // ended, while the run it started can still be executing -- and chat.history is
-// then the only place the id exists. active reports whether chat.history
+// then the only place the id exists. active reports whether the status read
 // described a run at all: the inFlightRun payload is the gateway's own run
 // descriptor and so opaque to this schema, and a descriptor that carries no
 // runId yields active=true with an empty id. Reading that as "nothing is
 // running" is wrong -- it means a run exists that cannot be named, which a
 // caller about to issue a session-scoped abort in its place needs to know.
 func (c *Client) SessionInFlightRun(ctx context.Context, sessionKey string) (string, bool, error) {
-	out, err := c.sessionHistory(ctx, sessionKey)
+	out, err := c.sessionRunStatus(ctx, sessionKey)
 	if err != nil {
 		return "", false, err
 	}
@@ -235,9 +306,22 @@ func (c *Client) ListQuestions(ctx context.Context) ([]QuestionRecord, error) {
 // to map a protocol-level reason such as QUESTION_ALREADY_TERMINAL onto their
 // own status without parsing message text.
 func ReasonOf(err error) string {
-	var re *rpcError
+	var re *RPCError
 	if errors.As(err, &re) {
 		return re.Reason
+	}
+	return ""
+}
+
+// CodeOf returns the gateway's error code (UNAVAILABLE, INVALID_REQUEST,
+// FORBIDDEN, ...) when err wraps a failed RPC, or "" otherwise. It is separate
+// from ReasonOf because the two are separate fields on the wire: a failure can
+// carry a code with no structured reason, and the retryable answer to a
+// destructive call is exactly that.
+func CodeOf(err error) string {
+	var re *RPCError
+	if errors.As(err, &re) {
+		return re.Code
 	}
 	return ""
 }
@@ -331,6 +415,32 @@ func (c *Client) CreateSession(ctx context.Context, sessionKey string) (SessionS
 	return SessionState{Model: model, PermissionMode: out.Entry.PermissionMode}, nil
 }
 
+// DeleteSession removes a session and its transcript (sessions.delete), so the
+// next turn under the same key starts a fresh conversation.
+//
+// deleteTranscript is sent explicitly rather than omitted: the gateway defaults
+// it to true, and a destructive call must not become a different one because a
+// remote default changed under it.
+//
+// A key that does not exist is a success with Deleted=false -- the protocol has
+// no not-found answer for this method -- so idempotence comes from the protocol
+// rather than from the caller. A key that is still active is refused with a
+// retryable UNAVAILABLE, and one that changed alongside the call with
+// INVALID_REQUEST and details.reason "session-changed"; both reach the caller as
+// an RPCError, classified through CodeOf / ReasonOf. The handler drains and
+// stops active work itself, so a caller does not have to abort first.
+func (c *Client) DeleteSession(ctx context.Context, key string) (SessionDeleteResult, error) {
+	raw, err := c.Call(ctx, "sessions.delete", sessionDeleteParams{Key: key, DeleteTranscript: true})
+	if err != nil {
+		return SessionDeleteResult{}, fmt.Errorf("sessions.delete %q: %w", key, err)
+	}
+	var out SessionDeleteResult
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return SessionDeleteResult{}, fmt.Errorf("decode sessions.delete %q: %w", key, err)
+	}
+	return out, nil
+}
+
 // EnsureSessionGuarded makes the session guarded, creating it if absent. A
 // patch failure is only retried as a create when it looks like the session is
 // missing; other errors propagate.
@@ -339,7 +449,7 @@ func (c *Client) EnsureSessionGuarded(ctx context.Context, key string) error {
 	if err == nil {
 		return nil
 	}
-	if re, ok := err.(*rpcError); ok && re.Code == "FORBIDDEN" {
+	if re, ok := err.(*RPCError); ok && re.Code == "FORBIDDEN" {
 		return err // permission problem -- do not paper over it with a create
 	}
 	// INVALID_REQUEST (or an unavailable/missing session) -- try create once.

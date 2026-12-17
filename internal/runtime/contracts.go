@@ -19,12 +19,18 @@ import (
 var ErrSessionNotFound = errors.New("session not found")
 
 const (
-	EventMessageStart     = "message_start"
-	EventAgentThinking    = "agent_thinking"
-	EventToolCall         = "tool_call"
-	EventToolResult       = "tool_result"
-	EventMessageDelta     = "message_delta"
-	EventTextReplace      = "text_replace"
+	EventMessageStart  = "message_start"
+	EventAgentThinking = "agent_thinking"
+	EventToolCall      = "tool_call"
+	EventToolResult    = "tool_result"
+	EventMessageDelta  = "message_delta"
+	EventTextReplace   = "text_replace"
+	// EventNarration carries the text the agent writes between tool calls: what
+	// it found and what it is about to do. Text is the block's FULL text, not an
+	// increment -- the gateway publishes this lane as a snapshot per block, and
+	// mirrors are cheaper than diffs -- and BlockID names the block it belongs
+	// to, so a consumer replaces rather than appends.
+	EventNarration        = "narration"
 	EventMessageDone      = "message_done"
 	EventApprovalPending  = "approval_pending"
 	EventApprovalResolved = "approval_resolved"
@@ -49,6 +55,10 @@ type QuestionItem struct {
 	Question    string           `json:"question"`
 	Options     []QuestionOption `json:"options"`
 	MultiSelect bool             `json:"multiSelect,omitempty"`
+	// IsOther is ask_user's declaration that free text is offered alongside the
+	// options, so the card draws a text input beside them. A question with no
+	// options is free text only.
+	IsOther bool `json:"isOther,omitempty"`
 }
 
 // QuestionPrompt is the runtime-neutral projection of a pending question.
@@ -73,7 +83,16 @@ type Event struct {
 	Message   string `json:"message,omitempty"`
 	Approved  *bool  `json:"approved,omitempty"`
 	Delta     string `json:"delta,omitempty"`
-	Error     string `json:"error,omitempty"`
+	// Text is the full text of a narration block (see EventNarration). It is a
+	// field of its own rather than a second meaning for Delta: within this
+	// contract delta means an increment, and a field that sometimes carries a
+	// snapshot is a field every reader has to re-derive.
+	Text string `json:"text,omitempty"`
+	// BlockID names the narration block Text belongs to. Same id means the same
+	// block, so the new Text replaces what the consumer holds; a new id means a
+	// new block.
+	BlockID string `json:"blockId,omitempty"`
+	Error   string `json:"error,omitempty"`
 	// Stopped reports that the turn ended because the user stopped it, as
 	// opposed to failing or completing. Only ever set on message_done, and
 	// never together with Error.
@@ -81,6 +100,16 @@ type Event struct {
 	// Question carries the pending question prompt on question_pending, with
 	// CallID holding the gateway question id used to answer it.
 	Question *QuestionPrompt `json:"question,omitempty"`
+	// CreatedAtMs and ExpiresAtMs are the gateway's stamps for the record an
+	// approval event is about, in epoch milliseconds as the gateway writes them.
+	// A session can hold several pending approvals at once, so CreatedAtMs is
+	// what orders their cards deterministically -- arrival order is not stable
+	// across a reload, and several cards without a sort key is a different order
+	// on every render. They are absolute rather than remainders because nothing
+	// renders a countdown from them; a reader that wanted one would send the
+	// remainder, as QuestionPrompt does.
+	CreatedAtMs int64 `json:"createdAtMs,omitempty"`
+	ExpiresAtMs int64 `json:"expiresAtMs,omitempty"`
 }
 
 // Marshal returns the SSE data payload for an event.
@@ -135,8 +164,16 @@ type LiveTurnRunner interface {
 
 // OneShotRunner drives non-interactive turns such as scheduled tasks and
 // synchronous inspections.
+//
+// RunOneShotTurn is deliberately named as the counterpart of RunLiveTurn. The
+// only reason to reach for this surface rather than the live one is that the
+// turn is one-shot, so the two names are what tells a caller which it holds --
+// the interface names alone are easy to skim past in a completion list. The
+// signature difference follows from the same distinction rather than being an
+// inconsistency: a one-shot turn has no Stop control, so there is no "stopped
+// by request" outcome for it to report (see TurnOutcome).
 type OneShotRunner interface {
-	StreamChat(ctx context.Context, params ChatParams, emit func(Event) error) error
+	RunOneShotTurn(ctx context.Context, params ChatParams, emit func(Event) error) error
 }
 
 // SessionReader exposes read-only session metadata and history.

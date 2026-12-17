@@ -9,6 +9,8 @@
 ARG OPENCLAW_IMAGE_TAG=2026.8.2
 
 FROM harbor.isuanova.com/library/golang:1.26-bookworm AS supervisor-build
+# Pin a patched Go patch release without re-mirroring the toolchain image.
+ENV GOTOOLCHAIN=auto
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
@@ -17,13 +19,18 @@ COPY internal/ ./internal/
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -o /out/cubepilot-supervisor ./cmd/cubepilot-supervisor
 
 FROM harbor.isuanova.com/library/openclaw:${OPENCLAW_IMAGE_TAG}
-ARG KUBECTL_VERSION=v1.36.1
+# Built with Go 1.26.10, which carries the stdlib security fixes; earlier
+# releases ship a vulnerable Go runtime. Stay on 1.36: platform clusters run
+# 1.35, and kubectl supports one minor of skew.
+ARG KUBECTL_VERSION=v1.36.6
 
 USER root
 # curl/ca-certificates ship in the openclaw runtime image; this only guards
-# against base drift and downloads kubectl.
+# against base drift and downloads kubectl. The upgrade applies bookworm
+# security updates the published base image has not picked up.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends curl ca-certificates \
+    && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
     && curl -fsSLo /usr/local/bin/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl" \
     && chmod +x /usr/local/bin/kubectl \
     && rm -rf /var/lib/apt/lists/*
@@ -35,10 +42,10 @@ RUN apt-get update \
 # change.
 COPY --from=supervisor-build /out/cubepilot-supervisor /usr/local/bin/cubepilot-supervisor
 
-# Workspace persona (AGENTS.md / SOUL.md) seed for the per-instance PVC; the
-# seed-workspace initContainer copies it to the PVC on first start.
-# Capability skills flow dynamically via the resolved agent config (Capability
-# CRD -> operator resolver -> internal API -> supervisor renders into workspace).
+# Workspace seed for the per-instance PVC: SOUL.md (the agent's tone file) only --
+# the operating conventions are part of the supervisor binary and are rendered
+# into the AGENTS.md managed block, so they are not seeded here. The
+# seed-workspace initContainer copies this with --no-clobber, once.
 COPY --chown=node:node workspace/ /opt/cubepilot/workspace/
 
 USER node

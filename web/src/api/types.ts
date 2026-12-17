@@ -20,6 +20,16 @@ export interface HistoryContentBlock {
 export interface HistoryMessage {
   role: 'user' | 'assistant' | 'toolResult'
   content: string | HistoryContentBlock[]
+  // What the gateway records on a durable assistant row it published as
+  // commentary. `itemId` (e.g. commentary-0) is what marks the row as a step
+  // rather than the answer, and `replacementText` is that step's text in full --
+  // the live lane carries the same step folded onto one line, so this is what a
+  // reload reads to put the step back whole (issue #216).
+  openclawStreamFallback?: {
+    itemId?: string
+    replacementText?: string
+    source?: string
+  }
 }
 
 export interface Task {
@@ -129,7 +139,7 @@ export interface PlatformObject {
   status?: Record<string, unknown>
 }
 
-// SSE events from /api/v1/messages
+// SSE events from POST /api/v1/sessions/{key}/messages
 export interface SSEMessageStart {
   type: 'message_start'
   sessionId: string
@@ -164,6 +174,17 @@ export interface SSETextReplace {
   sessionId: string
   delta: string
 }
+// The agent's between-tool narration (issue #216): what it found and what it is
+// about to do. `text` is the block's FULL text, not an increment -- the gateway
+// publishes this lane as one snapshot per block -- so a reader replaces the
+// block's text rather than appending. The same blockId means the same block; a
+// new one means the agent has moved on to a new step.
+export interface SSENarration {
+  type: 'narration'
+  sessionId: string
+  blockId: string
+  text: string
+}
 export interface SSEMessageDone {
   type: 'message_done'
   sessionId: string
@@ -191,6 +212,12 @@ export interface SSEApprovalPending {
   command?: string
   level?: 'read' | 'write'
   message?: string
+  // The gateway's stamps for this approval, in epoch milliseconds. One session
+  // can hold several pending approvals at once, and a card restored from the
+  // pending endpoint has no arrival order to sit in, so createdAtMs is what
+  // orders their cards.
+  createdAtMs?: number
+  expiresAtMs?: number
 }
 export interface SSEApprovalResolved {
   type: 'approval_resolved'
@@ -212,6 +239,10 @@ export interface QuestionItem {
   question: string
   options: QuestionOption[]
   multiSelect?: boolean
+  // ask_user declares with this that the human may answer in their own words
+  // instead of one of the options, so the card offers a text input beside them.
+  // A question with no options is free text only.
+  isOther?: boolean
 }
 
 export interface QuestionPrompt {
@@ -243,6 +274,7 @@ export type SSEEvent =
   | SSEToolResult
   | SSEMessageDelta
   | SSETextReplace
+  | SSENarration
   | SSEMessageDone
   | SSEApprovalPending
   | SSEApprovalResolved
@@ -250,7 +282,7 @@ export type SSEEvent =
   | SSEQuestionResolved
 
 // A question awaiting an answer, served by GET
-// /api/v1/sessions/{key}/question/pending (used to restore a question card
+// /api/v1/sessions/{key}/questions (used to restore a question card
 // after a reload). Mirrors the question_pending event payload.
 export interface PendingQuestion {
   id: string
@@ -259,8 +291,9 @@ export interface PendingQuestion {
 }
 
 // A write awaiting a decision, served by GET
-// /api/v1/sessions/{key}/approval/pending (used to restore an approval card
-// after a reload mid-approval).
+// /api/v1/sessions/{key}/approvals (used to restore approval cards after
+// a reload). Mirrors the approval_pending event payload, stamps included. The
+// endpoint answers the session's whole set: a session can hold several.
 export interface PendingApproval {
   sessionId: string
   approvalId: string
@@ -268,6 +301,8 @@ export interface PendingApproval {
   command: string
   level: 'read' | 'write'
   message?: string
+  createdAtMs?: number
+  expiresAtMs?: number
 }
 
 // Approvals (issue #116)

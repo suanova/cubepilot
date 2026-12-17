@@ -8,11 +8,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
-
 	"github.com/suanova/cubepilot/internal/audit"
 	"github.com/suanova/cubepilot/internal/metrics"
 	"github.com/suanova/cubepilot/internal/openclaw"
+	"github.com/suanova/cubepilot/internal/openclaw/ws"
 	agentruntime "github.com/suanova/cubepilot/internal/runtime"
 )
 
@@ -30,6 +29,16 @@ func canonicalSessionKey(key string) string {
 		return key
 	}
 	return "agent:" + agentMainKey + ":" + key
+}
+
+// hasSessionKey reports whether a canonicalised key names a conversation at all.
+//
+// It exists so the subresource handlers test one thing instead of spelling out
+// what canonicalSessionKey("") happens to produce: that sentinel is a consequence
+// of the canonical form, and a handler that hard-codes it keeps passing when the
+// form changes -- with an empty key, which addresses no conversation.
+func hasSessionKey(key string) bool {
+	return key != "" && key != "agent:"+agentMainKey+":"
 }
 
 // userOf resolves the operator identity for a request (phase one has no auth;
@@ -113,15 +122,31 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(history)
 }
 
-// handleMessages streams one chat turn to the client as CubePilot SSE events.
+// handleMessages serves POST /api/v1/sessions/{key}/messages: it appends one
+// user message to the named conversation and answers with the SSE stream of the
+// turn that message starts.
+//
+// The key is part of the path, and for a conversation that does not exist yet
+// the client is the one that proposes it. The server canonicalises rather than
+// mints, which is what keeps this the only route a new conversation needs: the
+// first POST is the moment the conversation really begins, on the gateway, in
+// the same request that starts its first turn. There is deliberately no create
+// route -- one that answered before the gateway knew the session would hand
+// back a key its own list endpoint denies, and a server-minted key cannot be
+// retried safely, because a lost response leaves the client unable to name what
+// it just created.
+//
+// The client may therefore send either form: a bare "conv-<uuid>" it generated,
+// or a canonical key it got back from an earlier call. canonicalSessionKey
+// accepts both, and message_start reports the canonical one, which is what the
+// client must use from then on.
 func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST required"})
 		return
 	}
 	var body struct {
-		SessionID string `json:"sessionId"`
-		Content   string `json:"content"`
+		Content string `json:"content"`
 	}
 	if !decodeJSONBody(w, r, &body) {
 		return
@@ -131,13 +156,13 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sessionKey := body.SessionID
-	if sessionKey == "" {
-		sessionKey = "conv-" + uuid.NewString()
-	}
 	// Use the gateway's canonical form (agent:main:<segment>) for everything so
 	// approval events (which carry it) route to the same stream (issue #20).
-	sessionKey = canonicalSessionKey(sessionKey)
+	sessionKey := canonicalSessionKey(subresourceKey(r.URL.Path, "/messages"))
+	if !hasSessionKey(sessionKey) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing session key"})
+		return
+	}
 	user := s.userOf(r)
 
 	metrics.Inc("cubepilot_messages_total", "role=user", 1)
@@ -188,6 +213,7 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 
 	// Ensure the instance is running; this may cold-start the Pod.
 	if err := s.mgr.Ensure(r.Context(), user); err != nil {
+		s.logf("chat %s: %s: turn ended: instance warming failed: %v", user, sessionKey, err)
 		_ = stream.Send(agentruntime.Event{Type: agentruntime.EventMessageDone, SessionID: sessionKey, Error: fmt.Sprintf("instance warming failed: %v", err)})
 		return
 	}
@@ -226,6 +252,19 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		metrics.Inc("cubepilot_turns_total", "status=failed", 1)
 	} else {
 		metrics.Inc("cubepilot_turns_total", "status=ok", 1)
+	}
+	// Say how the turn ended. A turn whose browser went away is otherwise
+	// invisible server-side: the run keeps going gateway-side while nothing
+	// observes it, and losing the stream is what leaves a parked question or
+	// confirmation with no way to deliver its continuation (issue #167).
+	took := time.Since(started).Round(time.Millisecond)
+	switch {
+	case streamErr == nil:
+		s.logf("chat %s: %s: turn done in %s", user, sessionKey, took)
+	case r.Context().Err() != nil:
+		s.logf("chat %s: %s: turn ended after %s: request context cancelled (%v)", user, sessionKey, took, r.Context().Err())
+	default:
+		s.logf("chat %s: %s: turn ended after %s: %v", user, sessionKey, took, streamErr)
 	}
 }
 
@@ -303,6 +342,23 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, v any) bool {
 // forcing it to handle two error formats for one status code.
 func writeNotFound(w http.ResponseWriter, msg string) {
 	writeJSON(w, http.StatusNotFound, map[string]any{"error": msg})
+}
+
+// writeGatewayError maps a failed gateway call onto the Portal status, through
+// the caller's own reason table.
+//
+// The structured reason is what separates an outcome from a failure: an approval
+// or question that expired, was answered elsewhere, or was rejected as
+// unanswerable is something the client acts on (close the card, re-sync it),
+// while a transport failure is a 502 it may retry. Only the table differs between
+// the two HITL surfaces, so only the table is passed in -- the mapping, the
+// log-only-on-502 rule and the response shape are the same call and live here.
+func (s *Server) writeGatewayError(w http.ResponseWriter, user, what string, err error, statusFor func(reason string) int) {
+	status := statusFor(ws.ReasonOf(err))
+	if status == http.StatusBadGateway {
+		s.logf("%s %s: %v", what, user, err)
+	}
+	writeJSON(w, status, map[string]any{"error": err.Error()})
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

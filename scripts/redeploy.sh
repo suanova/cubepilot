@@ -99,7 +99,7 @@ if ! helm get values "$HELM_RELEASE" -n "$NAMESPACE" -o yaml > "$stored_values" 
     values_file=()
   else
     # Any other read failure must not silently reset custom values (e.g. the
-    # HITL master key in api.extraEnv) to chart defaults -- fail closed.
+    # env vars in api.extraEnv) to chart defaults -- fail closed.
     echo "error: failed to read stored values for release $HELM_RELEASE:" >&2
     cat "$stored_err" >&2
     exit 1
@@ -111,10 +111,14 @@ helm upgrade --install "$HELM_RELEASE" "$CHART_DIR" -n "$NAMESPACE" \
   --kube-context "$KUBE_CONTEXT" \
   "${values_file[@]}" \
   --set imagePullPolicy=IfNotPresent \
-  --set agents.image="$IMAGE_REPO/cubepilot-openclaw:$IMAGE_TAG" \
-  --set operator.image="$IMAGE_REPO/cubepilot-operator:$IMAGE_TAG" \
-  --set api.image="$IMAGE_REPO/cubepilot-api:$IMAGE_TAG" \
-  --set web.image="$IMAGE_REPO/cubepilot-web:$IMAGE_TAG"
+  --set agents.image.repository="$IMAGE_REPO/cubepilot-openclaw" \
+  --set agents.image.tag="$IMAGE_TAG" \
+  --set operator.image.repository="$IMAGE_REPO/cubepilot-operator" \
+  --set operator.image.tag="$IMAGE_TAG" \
+  --set api.image.repository="$IMAGE_REPO/cubepilot-api" \
+  --set api.image.tag="$IMAGE_TAG" \
+  --set web.image.repository="$IMAGE_REPO/cubepilot-web" \
+  --set web.image.tag="$IMAGE_TAG"
 
 # ---- roll operator / api / web -------------------------------------------
 # The image tag is unchanged between iterations and imagePullPolicy is

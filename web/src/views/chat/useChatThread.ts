@@ -6,14 +6,15 @@
 // owns a line of what happens below -- which is the point: the SSE turn and
 // the parked-card races are the parts it would be worst to have two of.
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { api } from '@/api'
-import { ApiError } from '@/api/client'
+import { api, sessionPath } from '@/api'
+import { ApiError, getCurrentUser } from '@/api/client'
 import { streamSSE } from '@/api/sse'
-import { getCurrentUser } from '@/api/client'
-import type { HistoryContentBlock, HistoryMessage, PendingApproval, QuestionItem } from '@/api/types'
+import type { HistoryContentBlock, HistoryMessage, PendingApproval, QuestionItem, SSEEvent } from '@/api/types'
 import { showToast } from '@/stores/toast'
 import {
+  answerFor,
   attachToolResult,
+  newBubbleConfirm,
   newBubbleQuestion,
   setPhase,
   settleBubbleCards,
@@ -29,10 +30,10 @@ export interface ChatThreadApi {
   bubbles: BubbleMsg[]
   loadingHistory: boolean
   streaming: boolean
-  bannerUp: boolean
+  noStreamTurn: boolean
   runningElsewhere: boolean
   // The turn-status check itself failed. Kept apart from `runningElsewhere` so
-  // the banner never claims a turn nobody confirmed.
+  // the header never claims a turn nobody confirmed.
   turnCheckFailed: boolean
   stoppingElsewhere: boolean
   allowAlwaysOk: boolean
@@ -47,13 +48,43 @@ export interface ChatThreadApi {
   stopElsewhere(): Promise<void>
   retryTurnCheck(): void
   dismissTurnCheck(): void
-  decide(confirm: BubbleConfirm, decision: 'approve' | 'reject' | 'allow-always'): Promise<void>
+  decide(confirm: BubbleConfirm, decision: 'approve' | 'reject' | 'allow-always' | 'allow-turn'): Promise<void>
   pick(q: BubbleQuestion, item: QuestionItem, label: string): void
+  typeAnswer(q: BubbleQuestion, item: QuestionItem, text: string): void
   submitQuestion(q: BubbleQuestion): Promise<void>
   dismissQuestion(q: BubbleQuestion): Promise<void>
 }
 
-const user = getCurrentUser()
+// How often a view holding no stream for the session's turn asks whether that
+// turn is still running. Asking is the only way it can learn the turn ended, and
+// the turning point is exactly when the reply it is missing becomes available in
+// the history -- so the interval is the delay on the tail of an answer the user
+// is already reading. Two seconds: quick enough that the rest of the reply lands
+// while they are still looking at it, slow enough that a turn running for
+// minutes does not become a request storm.
+const noStreamTurnPollInterval = 2000
+
+// newConversationKey names a conversation that does not exist yet. The key is
+// the client's to choose: it goes in the path of the first message, and that
+// POST is also the moment the conversation is created, so there is no create
+// call to ask for one. The server canonicalises it (agent:main:<key>) and
+// message_start reports that form, which is what the view keeps from then on.
+//
+// It must be unique per conversation, because the server cannot tell a reused
+// key from a deliberate one -- posting to an existing conversation is the
+// ordinary case. randomUUID would be the obvious source and is not usable here:
+// it is defined only in a secure context, and the Portal is served over plain
+// http on a cluster address. getRandomValues has no such restriction.
+function newConversationKey(): string {
+  const bytes = new Uint8Array(16)
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes)
+  } else {
+    // No Web Crypto at all: an exotic embedder, or a test realm without it.
+    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256)
+  }
+  return `conv-${Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')}`
+}
 
 export function useChatThread({
   initialSessionKey,
@@ -76,13 +107,13 @@ export function useChatThread({
   // stream re-attach is out of scope.
   const [runningElsewhere, setRunningElsewhere] = useState(false)
   // The turn-status check itself failed. It is kept apart from
-  // `runningElsewhere` so the banner never claims a turn nobody confirmed, and
+  // `runningElsewhere` so the header never claims a turn nobody confirmed, and
   // it is still shown: the API answers 502 when it cannot determine, and
   // "cannot tell" is not "idle" -- hiding Stop here would strand exactly the
   // user whose turn is running.
   const [turnCheckFailed, setTurnCheckFailed] = useState(false)
-  // The session whose banner Stop is waiting on `/abort`, or null. The server
-  // answers only once the turn has settled -- seconds -- so the banner's Stop
+  // The session whose composer Stop is waiting on `/abort`, or null. The
+  // server answers only once the turn has settled -- seconds -- so the header
   // reads "Stopping…" and the composer's Send is disabled for the whole window.
   // It is also what refuses a send in that window, because Enter reaches
   // `sendMessage` past the disabled button.
@@ -110,6 +141,9 @@ export function useChatThread({
   // event arrived, and nothing would ever render.
   const streamGenRef = useRef(0)
   const abortRef = useRef<AbortController | null>(null)
+  // The re-attach stream this view holds, if any (issue #167): one at a time,
+  // and retired by dropStream like the turn stream it observes.
+  const attachRef = useRef<AbortController | null>(null)
   // One submission at a time. The guard matters for a redirect: the textarea
   // keeps the typed text for the whole abort round trip, so without it a second
   // Enter in that window passes `if (!text) return` and `if (streaming)` both
@@ -165,17 +199,60 @@ export function useChatThread({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // The without-a-stream banner is on screen: a turn this view holds no stream
-  // for, so the banner's Stop is the direct way to end it -- and a send while it
-  // is up is a redirect, which `sendMessage` runs through its own
+  // A turn this view holds no stream for is only ever observed by asking, and
+  // its output arrives on the next history refresh -- this is what performs that
+  // refresh. Without it nothing here learns the turn ended: the reply stays as
+  // truncated as the history snapshot the view loaded, and the header keeps
+  // claiming a turn that is already over, until the user switches sessions or
+  // reloads. A stream that died mid-turn lands in exactly this state, which is
+  // what makes that half-answer permanent.
+  //
+  // The poll ends with the state it is keyed on: the refresh below calls
+  // clearTurnElsewhere, and a session switch or a new chat bumps the generation
+  // the in-flight answer is checked against.
+  useEffect(() => {
+    if (!runningElsewhere) return
+    const id = currentSessionId
+    if (!id) return
+    const gen = streamGenRef.current
+    let cancelled = false
+    const timer = setInterval(() => {
+      void (async () => {
+        let active: boolean
+        try {
+          ;({ active } = await api.sessionTurn(id))
+        } catch {
+          // "Cannot tell" is not "finished", so keep asking -- the same reading
+          // the header's own check refuses to collapse into "idle".
+          return
+        }
+        if (cancelled || streamGenRef.current !== gen) return
+        if (active) return
+        clearTurnElsewhere()
+        // keepVisible: the conversation on screen is being completed, not
+        // replaced, and blanking it to refill with the same thread plus a tail
+        // is a flash the user did not ask for.
+        void loadHistory(id, true)
+      })()
+    }, noStreamTurnPollInterval)
+    return () => {
+      cancelled = true
+      clearInterval(timer)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [runningElsewhere, currentSessionId])
+
+  // A turn this view holds no stream for -- confirmed, or uncheckable -- is the
+  // session's live state: the composer's Stop is the direct way to end it, and a
+  // send while it is up is a redirect, which `sendMessage` runs through its own
   // stop-then-send sequence.
-  const bannerUp = (runningElsewhere || turnCheckFailed) && !streaming
+  const noStreamTurn = (runningElsewhere || turnCheckFailed) && !streaming
   // ...and that Stop is waiting on the server for the session on screen. The
   // turn is then still running, so a send must not go out yet: it would be
-  // POSTed against a session whose turn is still settling, and retiring the
-  // banner would take away that turn's only Stop control. Both the controls and
+  // POSTed against a session whose turn is still settling, and retiring this
+  // state would take away that turn's only Stop control. Both the controls and
   // the refusal in `sendMessage` read this.
-  const stoppingElsewhere = bannerUp && stoppingSession === currentSessionId
+  const stoppingElsewhere = noStreamTurn && stoppingSession === currentSessionId
 
 
   function scrollThread() {
@@ -196,14 +273,23 @@ export function useChatThread({
   // header would be a lie), but a refresh of the session already on screen must
   // -- blanking and refilling is a visible flash on every reopen, and the
   // content is about to be the same conversation.
-  async function loadHistory(id: string, keepVisible = false) {
+  async function loadHistory(id: string, keepVisible = false, recover: { attach?: boolean } = {}) {
+    // The generation this read belongs to, checked again once it answers. The
+    // check cannot be left to the caller: the response is applied here, and a
+    // session switch during the request has to win -- otherwise a slower answer
+    // for the session the user left paints its thread under the header of the
+    // one they moved to. The attach's catch-up made that reachable with no user
+    // action at all, but the race is the same one a switch already had.
+    const gen = streamGenRef.current
     setLoadingHistory(true)
     if (!keepVisible) setBubbles([])
     try {
       const items = await api.sessionHistory(id)
+      if (streamGenRef.current !== gen) return
       renderHistory(items, id)
-      void recoverPending(id)
+      void recoverPending(id, recover.attach ?? true)
     } catch (e) {
+      if (streamGenRef.current !== gen) return
       // A 404 is "this conversation has not started", which is not a failure:
       // every conversation is in that state until its first message reaches the
       // server. Painting it as one would make a brand-new conversation look
@@ -212,11 +298,15 @@ export function useChatThread({
       if (e instanceof ApiError && e.status === 404) {
         setBubbles([])
       } else {
-        setBubbles([{ kind: 'assistant', text: 'History load failed: ' + String(e), tools: [], thinking: false }])
+        setBubbles([{ kind: 'assistant', text: 'History load failed: ' + String(e), items: [], thinking: false }])
       }
     } finally {
-      setLoadingHistory(false)
-      requestAnimationFrame(scrollThread)
+      // Only while this read is still the view's: a superseding load owns the
+      // flag, and its own finally is the one that clears it.
+      if (streamGenRef.current === gen) {
+        setLoadingHistory(false)
+        requestAnimationFrame(scrollThread)
+      }
     }
   }
 
@@ -233,13 +323,19 @@ export function useChatThread({
   // answer is applied only while the view still holds it -- the same
   // capture-then-re-check the redirect continuation uses. A session switch or a
   // new chat in the window runs dropStream(), and an answer for the session the
-  // user left must not paint a banner onto the view they moved to.
-  async function checkTurnElsewhere(id: string, gen: number) {
+  // user left must not paint a status onto the view they moved to.
+  //
+  // `onIdle` is the caller's follow-up for a turn the server reports as over --
+  // the attach's catch-up is the one caller that needs it. It runs only for an
+  // answer this view still holds the generation for, so it can never be the
+  // session the user left.
+  async function checkTurnElsewhere(id: string, gen: number, onIdle?: () => void) {
     try {
       const { active } = await api.sessionTurn(id)
       if (streamGenRef.current !== gen) return
       setRunningElsewhere(!!active)
       setTurnCheckFailed(false)
+      if (!active) onIdle?.()
     } catch {
       // Never folded into "not running": the API answers 502 exactly when it
       // could not determine whether the turn is still going.
@@ -249,9 +345,9 @@ export function useChatThread({
     }
   }
 
-  // retryTurnCheck re-asks after a failed check. Without it an "unknown" banner
-  // would have no way back to a definite answer short of leaving the session,
-  // which is a poor trade for one cheap GET. The banner is withdrawn while the
+  // retryTurnCheck re-asks after a failed check. Without it a "could not check"
+  // status would have no way back to a definite answer short of leaving the
+  // session, which is a poor trade for one cheap GET. It is withdrawn while the
   // retry is in flight and returns if the check fails again.
   function retryTurnCheck() {
     if (!currentSessionId) return
@@ -259,12 +355,12 @@ export function useChatThread({
     void checkTurnElsewhere(currentSessionId, streamGenRef.current)
   }
 
-  // dismissTurnCheck withdraws the "could not check" banner on request. Retry is
+  // dismissTurnCheck withdraws the "could not check" status on request. Retry is
   // the way back to an answer, but it is not a way *out*: for a channel this
   // process cannot use, every retry fails the same way, and a reload fails the
-  // check again, so the banner would sit over a conversation that is otherwise
-  // perfectly usable with no control that removes it. Dismissing claims nothing
-  // -- the next reload, session switch or Retry asks again, and a send is
+  // check again, so the status would sit in the header of a conversation that is
+  // otherwise perfectly usable, with no control that removes it. Dismissing claims
+  // nothing -- the next reload, session switch or Retry asks again, and a send is
   // unaffected -- it only stops the alarm from being permanent.
   function dismissTurnCheck() {
     clearTurnElsewhere()
@@ -280,39 +376,57 @@ export function useChatThread({
       .catch(() => setAllowAlwaysOk(false))
   }
 
-  // After a reload mid-approval the platform still holds the pending write; this
-  // restores its confirmation card from the pending endpoint (issue #20). The
-  // result is discarded if the user switched sessions while it was in flight.
-  async function recoverPending(id: string) {
+  // After a reload mid-approval the gateway still holds the pending write; this
+  // restores its confirmation cards from the pending endpoint (issue #20), all of
+  // them (issue #226). The result is discarded if the user switched sessions
+  // while it was in flight.
+  //
+  // `attach` is what it does with a restored card: draw it and open the stream its
+  // answer's output comes back on (the default), or draw it and open nothing. A
+  // reload that follows an attach which already failed passes false -- the card is
+  // still the user's only control, but re-attaching from there is the one thing
+  // that can make a catch-up feed itself: the reload redraws the card, the attach
+  // is refused again for the same reason, and the follow-up asks for another
+  // reload. Nothing here can observe that run any better on the second try.
+  async function recoverPending(id: string, attach = true) {
+    // The card a restored question or approval is drawn on: it is also what the
+    // re-attach stream renders the parked turn's continuation into (issue #167),
+    // so answering in this tab shows the output here.
+    let attachBubble: BubbleMsg | null = null
     // Questions first: a parked ask_user turn is the more recent state, and a
     // session can hold several open questions (one card per record).
     try {
       const pending = await api.pendingQuestions(id)
       if (activeSessionRef.current !== id) return // stale: a different session is now active
       if (pending.length > 0) {
-        setBubbles((prev) => [
-          ...prev,
-          {
-            kind: 'assistant' as const,
-            tools: [],
-            thinking: false,
-            phase: 'done' as const,
-            questions: pending.map((p) => newBubbleQuestion(id, p.id, p.questions, p.timeoutSeconds)),
-          },
-        ])
+        const { bubble, existed } = parkedBubble()
+        for (const p of pending) {
+          bubble.items.push({ kind: 'question', question: newBubbleQuestion(id, p.id, p.questions, p.timeoutSeconds) })
+        }
+        // Mirrored into the ref before the state update lands, because the
+        // approvals lookup below parks its cards on the newest assistant bubble
+        // and it is not a render: reading the list this push just replaced would
+        // make it append a second, empty bubble of its own -- and that bubble is
+        // what would be on screen, with the question nowhere in it.
+        const next = existed ? [...bubblesRef.current] : [...bubblesRef.current, bubble]
+        bubblesRef.current = next
+        setBubbles(next)
         requestAnimationFrame(scrollThread)
+        attachBubble = bubble
       }
     } catch (e) {
-      // 404 is the ordinary "nothing pending for this session" answer. Anything
-      // else (a gateway failure, a dropped channel) means we could not tell: a
-      // parked turn would then look like an idle one, with no card and no way
-      // to send another message, so say so instead of staying silent.
-      if (!(e instanceof ApiError && e.status === 404) && activeSessionRef.current === id) {
+      // The pending set is a collection read, so "nothing is pending" is a 200
+      // with an empty list and never reaches here. Anything that does is a real
+      // failure to read it -- a gateway failure, a dropped channel -- which
+      // means we could not tell. A parked turn would then look like an idle one,
+      // with no card and no way to send another message, so say so instead of
+      // staying silent.
+      if (activeSessionRef.current === id) {
         setBubbles((prev) => [
           ...prev,
           {
             kind: 'assistant' as const,
-            tools: [],
+            items: [],
             thinking: false,
             phase: 'done' as const,
             error: `Could not check for a pending question: ${String(e)}`,
@@ -320,31 +434,81 @@ export function useChatThread({
         ])
       }
     }
-    let p: PendingApproval
+    let approvals: PendingApproval[]
     try {
-      p = await api.pendingApproval(id)
-    } catch {
-      return // no pending approval for this session
+      approvals = await api.pendingApprovals(id)
+    } catch (e) {
+      // No pending approval for this session is an empty list, not an error, so
+      // whatever lands here is the platform failing to read the gateway --
+      // meaning a parked write may be invisible. A restored question still needs
+      // the stream its answer's output comes back on. The card was appended
+      // before this lookup went out, so this path can land after a switch, with
+      // dropStream already run -- attaching then would open an invisible stream
+      // for the session the user left, holding its one stream against every
+      // legitimate client until the next switch or the server's cap. Same guard
+      // as the success path below.
+      if (activeSessionRef.current === id) {
+        setBubbles((prev) => [
+          ...prev,
+          {
+            kind: 'assistant' as const,
+            items: [],
+            thinking: false,
+            phase: 'done' as const,
+            error: `Could not check for a pending approval: ${String(e)}`,
+          },
+        ])
+      }
+      if (attach && attachBubble && activeSessionRef.current === id) void attachTurn(id, attachBubble)
+      return
     }
     if (activeSessionRef.current !== id) return // stale: a different session is now active
-    setBubbles((prev) => [
-      ...prev,
-      {
-        kind: 'assistant' as const,
-        tools: [],
-        thinking: false,
-        phase: 'done' as const,
-        confirm: {
-          sessionId: p.sessionId,
-          approvalId: p.approvalId,
-          command: p.command,
-          level: p.level,
-          message: p.message,
-        },
-      },
-    ])
-    syncAllowAlways()
-    requestAnimationFrame(scrollThread)
+    const { bubble: confirmBubble, existed } = parkedBubble()
+    let parkedBubbleHasCard = false
+    for (const p of approvals) {
+      // One card per approval, and none for one this view already holds: a
+      // restore read and a live event are two accounts of the same approval,
+      // and the id is what says so.
+      if (confirmBubble.items.some((i) => i.kind === 'approval' && i.confirm.approvalId === p.approvalId)) {
+        continue
+      }
+      confirmBubble.items.push({ kind: 'approval', confirm: newBubbleConfirm(p.sessionId, p) })
+      parkedBubbleHasCard = true
+    }
+    // An empty set draws nothing. Appending the bubble anyway would replace the
+    // one a restored question is already on -- this read is not a render, so
+    // `bubblesRef.current` is still the list from before that push -- and the
+    // question card would be off screen with no way back to it.
+    if (parkedBubbleHasCard) {
+      const next = existed ? [...bubblesRef.current] : [...bubblesRef.current, confirmBubble]
+      bubblesRef.current = next
+      setBubbles(next)
+      syncAllowAlways()
+      requestAnimationFrame(scrollThread)
+    }
+    // An approval parks the run just like a question, so the same stream carries
+    // its continuation. The question card wins when both exist: it sits above the
+    // approval, so the resumed output reads as its answer. Nothing parked means
+    // nothing to attach to -- and the route would refuse an attach for a run that
+    // is not parked, which the caller would then have to tell apart from a
+    // failure.
+    const card = attachBubble || (parkedBubbleHasCard ? confirmBubble : null)
+    if (attach && card) void attachTurn(id, card)
+  }
+
+  // parkedBubble is the bubble a restored card belongs to: the turn the parked
+  // run is on. A parked run is the newest thing in its session -- the session is
+  // blocked on it, so nothing was produced after it -- which makes the last
+  // assistant bubble the parked turn, and the card lands where the question or
+  // the write actually happened instead of in a bubble of its own at the end.
+  // A transcript with no assistant turn yet (nothing of the parked run has
+  // settled, which is what a run parked on its first tool call looks like) gets
+  // a bubble of its own to carry the card.
+  function parkedBubble(): { bubble: BubbleMsg; existed: boolean } {
+    const list = bubblesRef.current
+    const last = list[list.length - 1]
+    if (last && last.kind === 'assistant') return { bubble: last, existed: true }
+    return { bubble: { kind: 'assistant', items: [], thinking: false, phase: 'done' }, existed: false }
   }
 
   // The gateway serves a history message's content either as a plain string
@@ -392,7 +556,7 @@ export function useChatThread({
   // produced is the partial the abort will persist -- and a turn stopped before
   // it produced any text persists no row at all (the gateway captures an aborted
   // partial only when the run's text buffer has content), so there is nothing to
-  // mark and no evidence to record. With no stream -- the banner -- the only
+  // mark and no evidence to record. With no stream of this view's own, the only
   // thing this view can recognise the row by later is the transcript it has
   // already rendered.
   function stopEvidence(): StopEvidence | null {
@@ -450,9 +614,14 @@ export function useChatThread({
   function renderHistory(items: HistoryMessage[], session: string) {
     const out: BubbleMsg[] = []
     let last: BubbleMsg | null = null
+    // The narration block ids this rebuild hands out. They are only ever
+    // compared with each other, within this render -- the live path numbers its
+    // own -- so a counter is enough to keep "same block" meaning the same thing
+    // here.
+    let narrationBlocks = 0
     const openAssistant = () => {
       if (last && last.kind === 'assistant') return
-      last = { kind: 'assistant', tools: [], thinking: false, phase: 'done' }
+      last = { kind: 'assistant', items: [], thinking: false, phase: 'done' }
       out.push(last)
     }
     for (const it of items) {
@@ -460,7 +629,7 @@ export function useChatThread({
       if (it.role === 'user') {
         for (const c of content) {
           if (c.type === 'text' && c.text) {
-            out.push({ kind: 'user', text: c.text, tools: [], thinking: false })
+            out.push({ kind: 'user', text: c.text, items: [], thinking: false })
           }
         }
         last = null
@@ -471,11 +640,35 @@ export function useChatThread({
         const hasText = content.some((c) => c.type === 'text' && c.text)
         if (!hasTool && !hasText) continue
         openAssistant()
+        // A step, not the answer -- and the gateway says which is which: it
+        // splits a mixed row before serving history, giving the commentary its
+        // own row marked `openclawStreamFallback`, and leaving the rest as the
+        // tool calls plus whatever the answer was. So an unmarked row's text is
+        // the answer, never a step: a row like `[toolCall, {text: "Done."}]` is
+        // a tool call and a finished answer, and reading it as narration both
+        // invents a step and eats the answer.
+        const fallback = it.openclawStreamFallback
+        const marked = typeof fallback?.itemId === 'string' && fallback.itemId !== ''
+        if (marked) {
+          // `replacementText` is the gateway's own record of the step, so an
+          // empty one is an answer -- this step said nothing -- and not a
+          // missing field to fall back from.
+          const stepText = fallback?.replacementText ?? content
+            .map((c) => (c.type === 'text' && c.text ? c.text : ''))
+            .join('')
+          if (stepText.trim()) {
+            last!.items.push({ kind: 'narration', blockId: `h${++narrationBlocks}`, text: stepText })
+          }
+        }
         for (const c of content) {
           if (c.type === 'toolCall') {
-            last!.tools.push({ name: c.name || 'exec', cmd: toolArgsDisplay(c.arguments), callID: c.id || '', done: true })
-          } else if (c.type === 'text' && c.text) {
-            last!.text = (last!.text ? last!.text + '\n' : '') + c.text
+            last!.items.push({
+              kind: 'tool',
+              tool: { name: c.name || 'exec', cmd: toolArgsDisplay(c.arguments), callID: c.id || '', done: true },
+            })
+          } else if (c.type === 'text' && c.text && !marked) {
+            // The reply, and only ever one per turn: the newest one wins.
+            last!.text = c.text
           }
         }
         continue
@@ -485,11 +678,17 @@ export function useChatThread({
       if (it.role === 'toolResult') {
         openAssistant()
         for (const c of content) {
-          if (c.type === 'text' && c.text) attachToolResult(last!.tools, '', c.text)
+          if (c.type === 'text' && c.text) attachToolResult(last!.items, '', c.text)
         }
       }
     }
-    setBubbles(applyStoppedTurn(out, session))
+    const next = applyStoppedTurn(out, session)
+    // Mirrored into the ref before the state update lands, because the recovery
+    // that runs straight after a reload reads this view's bubbles to find the
+    // turn a restored card belongs to -- and it is not a render, so it would
+    // otherwise read the list this reload just replaced.
+    bubblesRef.current = next
+    setBubbles(next)
   }
 
   // dropStream retires the live stream: every event still in flight for it is
@@ -497,18 +696,21 @@ export function useChatThread({
   // The streaming flag is cleared here rather than left to the retiring
   // stream's own `finally`, which sees itself as stale and refuses to touch it.
   //
-  // The without-a-stream banner is retired with it -- both describe a turn this
+  // The no-stream turn status is retired with it -- both describe a turn this
   // view is leaving behind -- and the generation bump discards a turn-status
   // check still in flight for it, whose snapshot could otherwise re-arm a
-  // banner that has just been retired.
+  // status that has just been retired.
   function dropStream() {
     streamGenRef.current++
     abortRef.current?.abort()
+    // The re-attach stream belongs to the same turn this view is leaving behind:
+    // a visit to the session restores its card and attaches again (issue #167).
+    attachRef.current?.abort()
     setStreaming(false)
     clearTurnElsewhere()
   }
 
-  // clearTurnElsewhere retires the without-a-stream banner, both states at once
+  // clearTurnElsewhere retires the no-stream turn state, both parts at once
   // so they can never disagree. The paths that leave a session's turn behind --
   // a switch, a new chat, a stop -- all go through dropStream; a send clears it
   // alongside its own generation bump; and the check's own answer is the third.
@@ -547,7 +749,7 @@ export function useChatThread({
     activeSessionRef.current = id
     void loadHistory(id, true)
     // A turn may have started elsewhere while the panel was shut; asking is the
-    // only way to find out, and the banner's Stop is then the only control that
+    // only way to find out, and the composer's Stop is then the only control that
     // can end it.
     void checkTurnElsewhere(id, streamGenRef.current)
   }
@@ -611,13 +813,13 @@ export function useChatThread({
   // already contains the stopped turn's partial output.
   //
   // It shares `stoppingRef` with the streaming Stop: both issue the same
-  // gateway abort. The banner's button is still on screen for the whole round
+  // gateway abort. The composer's button is still on screen for the whole round
   // trip -- it is only withdrawn once the server has answered -- and it is
   // disabled in the meantime, but `stoppingRef` is what actually refuses a
   // click that arrives before that re-render: a second POST for a turn that is
   // already settling is redundant at best. A stop the server refuses is an
   // expected outcome -- 504 means it did not settle in time, 502 that the
-  // channel was unavailable -- so it is surfaced as a toast and the banner
+  // channel was unavailable -- so it is surfaced as a toast and the status
   // stays, because the turn is then still running.
   async function stopElsewhere() {
     const session = currentSessionId
@@ -651,12 +853,277 @@ export function useChatThread({
     // stopped, and only this tab knows it (see stoppedTurnsRef).
     markStoppedTurn(session, evidence)
     if (streamGenRef.current !== gen) return
-    // dropStream, not clearTurnElsewhere: the banner is done, and the
+    // dropStream, not clearTurnElsewhere: the state is done, and the
     // generation bump discards a turn-status check still in flight for it,
-    // whose pre-stop snapshot would otherwise re-arm the banner the stop just
+    // whose pre-stop snapshot would otherwise re-arm the status the stop just
     // retired.
     dropStream()
     await loadHistory(session)
+  }
+
+  // attachTurn observes a turn this view did not start (issue #167). After a
+  // reload the question or approval card comes back from the pending endpoint,
+  // but the run parked on it is only observable over a stream: the request that
+  // carried the turn died with the page, so without this the answer settles the
+  // card and then shows nothing until the next reload.
+  //
+  // The stream the server gives back is the session's one stream, so this is
+  // also the reason a tab that merely attached is the tab that renders what the
+  // answer produced.
+  async function attachTurn(id: string, bubble: BubbleMsg) {
+    attachRef.current?.abort()
+    const ctl = new AbortController()
+    attachRef.current = ctl
+    const gen = streamGenRef.current
+    // Whether the server's own terminal reached this stream, which is the one
+    // thing that separates a stream that observed the run from one that ended
+    // without observing it. The helper's *synthesized* terminal says nothing of
+    // the sort -- it is a statement about the transport -- and the attach never
+    // lets it reach the bubble (see below).
+    let observedTerminal = false
+    try {
+      await streamSSE(
+        sessionPath(id, '/turn/events'),
+        // streamSSE fetches directly, so the identity every other request gets
+        // from apiFetch has to be passed here explicitly, as the turn stream
+        // does. Without it the server resolves the default user -- and a card
+        // restored under a selected one is then attached on a gateway that
+        // holds nothing for that session, which answers 404.
+        { headers: { 'X-CubePilot-User': getCurrentUser() } },
+        (_evName, ev) => {
+          // An aborted stream is this view walking away, not a failed turn.
+          if (ctl.signal.aborted) return
+          // A synthesized terminal is the stream helper's own, emitted when the
+          // request failed before any response arrived, or when the stream ended
+          // without the server's terminal (see streamSSE). It has nothing to say
+          // about this bubble: the attach never carried a turn, so there is no
+          // turn of this card's to end -- passing it on would mark a card
+          // restored from the pending endpoint as `transportLost` over a
+          // connection that never opened.
+          if (ev.type === 'message_done' && ev.synthetic) return
+          if (ev.type === 'message_done') observedTerminal = true
+          applyTurnEvent(bubble, ev)
+          // An observed turn that really ended answers the header's question:
+          // nothing is running any more, so its Stop must not sit there offering
+          // to abort a turn that is already over.
+          if (ev.type === 'message_done') clearTurnElsewhere()
+        },
+        ctl.signal,
+        // A refusal is not a stream that ended, and none of it may reach the
+        // card: the helper's synthesized terminal would stamp a card restored
+        // from the pending endpoint as a lost transport. What a refusal means
+        // for the turn is the follow-up below, which asks.
+        () => {},
+      )
+    } catch {
+      /* the request never started; the card stays as it is */
+    }
+    if (observedTerminal || ctl.signal.aborted) return
+    // Nothing here ever observed the run. That covers a stream that ended without
+    // the server's terminal, and every refusal -- the 404 of a card answered
+    // before the request arrived, the 409 of another tab holding the session's
+    // stream, a failure that left no stream at all. None of them says the run is
+    // over, so ask: a run still going is the no-stream turn status's job, and
+    // that status polls for the moment its output lands (see the effect above),
+    // while a run already done has output in the transcript that only a reload
+    // brings back. The reload draws a still-pending card but attaches nothing --
+    // an attach just failed here, and re-attaching from a reload is what would
+    // let this catch-up feed itself (see recoverPending).
+    void checkTurnElsewhere(id, gen, () => void loadHistory(id, true, { attach: false }))
+  }
+
+  // applyTurnEvent folds one SSE event into the bubble it belongs to. It is the
+  // one render path for a turn's output, shared by the stream this tab started
+  // (POST .../messages) and one it re-attached to (GET .../turn/events,
+  // issue #167), so a turn this tab merely observes renders like one it drove.
+  // The two carry the same event vocabulary, which is why they are named after
+  // the events rather than after the stream.
+  //
+  // Two things are deliberately not here, because they belong to the stream
+  // rather than to the bubble: `message_start` (which session the stream turned
+  // out to be for) and the follow-up a *synthetic* terminal needs (asking the
+  // server whether a run was left behind). Both callers intercept those first.
+  function applyTurnEvent(bubble: BubbleMsg, ev: SSEEvent) {
+    if (ev.type === 'agent_thinking') {
+      setPhase(bubble, 'thinking')
+      return
+    }
+    if (ev.type === 'narration') {
+      // The agent's between-tool narration (issue #216). The text is the block's
+      // whole snapshot, not an increment, so the same blockId replaces what this
+      // view holds and a new one starts a new block. The block belongs where it
+      // arrived: between the cards it introduces. A blank snapshot is not a
+      // paragraph, but nothing else about the text is this view's to change --
+      // trimming it would rewrite what the gateway chose to say.
+      const text = ev.text || ''
+      if (!text.trim()) return
+      setPhase(bubble, 'thinking')
+      const previous = bubble.items[bubble.items.length - 1]
+      if (previous && previous.kind === 'narration' && previous.blockId === ev.blockId) {
+        previous.text = text
+      } else {
+        bubble.items.push({ kind: 'narration', blockId: ev.blockId || '', text })
+      }
+      return
+    }
+    if (ev.type === 'tool_call') {
+      setPhase(bubble, 'tools')
+      bubble.items.push({
+        kind: 'tool',
+        tool: { name: ev.name, cmd: toolArgsDisplay(ev.arguments), callID: ev.callId || '', done: false },
+      })
+      return
+    }
+    if (ev.type === 'tool_result') {
+      setPhase(bubble, 'tools')
+      // Attach unconditionally (an empty output is still a result): the
+      // call must be marked done even when the tool returned nothing.
+      attachToolResult(bubble.items, ev.callId || '', ev.output || '')
+      return
+    }
+    if (ev.type === 'approval_pending') {
+      // A write is parked awaiting the human (issue #20). Show the card
+      // immediately rather than waiting for the next 1s ticker render. The card
+      // itself is drawn in the composer dock while it is pending; the item holds
+      // its place in the turn, so the record of the decision lands beside the
+      // call it gated.
+      //
+      // An approval this view already holds is not a second card: a restore read
+      // and a live event are two independent accounts of the same approval
+      // (issue #226), and the id is what says so.
+      const approvalId = ev.callId || ''
+      if (approvalId && bubble.items.some((i) => i.kind === 'approval' && i.confirm.approvalId === approvalId)) {
+        return
+      }
+      setPhase(bubble, 'tools')
+      bubble.items.push({
+        kind: 'approval',
+        confirm: newBubbleConfirm(ev.sessionId || currentSessionId || '', {
+          approvalId,
+          command: ev.command || '',
+          level: ev.level || 'write',
+          message: ev.message,
+          createdAtMs: ev.createdAtMs,
+          expiresAtMs: ev.expiresAtMs,
+        }),
+      })
+      syncAllowAlways()
+      setBubbles([...bubblesRef.current])
+      requestAnimationFrame(scrollThread)
+      return
+    }
+    if (ev.type === 'approval_resolved') {
+      // Settle the card the platform says it settled, by id. Taking any card
+      // instead -- the newest, say -- is how a decision on one approval used to
+      // close another's card while leaving the one the user answered on screen.
+      const item = bubble.items.find(
+        (i) => i.kind === 'approval' && !i.confirm.resolved && i.confirm.approvalId === ev.callId,
+      )
+      if (item && item.kind === 'approval') {
+        item.confirm.resolved = true
+        // `approved` is a *bool on the wire: absent means nobody decided
+        // this -- the turn was stopped while the write was parked -- and
+        // that is not the same as the explicit false of a rejection.
+        // Copying it only when present leaves the card reading "Stopped"
+        // instead of painting the user a red "Rejected" they never chose.
+        if (ev.approved !== undefined) item.confirm.approved = ev.approved
+        item.confirm.busy = false
+        setBubbles([...bubblesRef.current])
+      }
+      return
+    }
+    if (ev.type === 'question_pending') {
+      // The agent's ask_user tool is parked on a human answer (issue
+      // #161). Show the question card immediately; its tool card is
+      // suppressed server-side so this is the only surface for it.
+      if (ev.question && ev.question.questions?.length) {
+        setPhase(bubble, 'tools')
+        bubble.items.push({
+          kind: 'question',
+          question: newBubbleQuestion(
+            ev.sessionId || currentSessionId || '',
+            ev.callId || '',
+            ev.question.questions,
+            ev.question.timeoutSeconds,
+          ),
+        })
+        setBubbles([...bubblesRef.current])
+        requestAnimationFrame(scrollThread)
+      }
+      return
+    }
+    if (ev.type === 'question_resolved') {
+      // Settle only the matching card: another question of this turn may
+      // still be open.
+      const item = bubble.items.find(
+        (i) => i.kind === 'question' && (!ev.callId || i.question.questionId === ev.callId),
+      )
+      if (item && item.kind === 'question') {
+        item.question.resolved = true
+        item.question.outcome = ev.message || 'answered'
+        item.question.busy = false
+        setBubbles([...bubblesRef.current])
+      }
+      return
+    }
+    if (ev.type === 'message_delta') {
+      setPhase(bubble, 'streaming')
+      bubble.text = (bubble.text || '') + (ev.delta || '')
+      return
+    }
+    if (ev.type === 'text_replace') {
+      // Snapshot superseding earlier text (e.g. commentary rewritten after
+      // a tool ran): replace, never append (issue #130). The text it
+      // supersedes is kept rather than dropped -- it is what the user was
+      // reading when the rewrite landed, and a rewrite is not a reason to
+      // take it away from them (issue #204). Only a rewrite that would
+      // change nothing is discarded, so a repeated snapshot cannot pile up
+      // copies of the same text.
+      setPhase(bubble, 'streaming')
+      const next = ev.delta || ''
+      if (bubble.text && bubble.text !== next) {
+        bubble.superseded = [...(bubble.superseded || []), bubble.text]
+      }
+      bubble.text = next
+      return
+    }
+    if (ev.type === 'message_done') {
+      // A synthesized terminal is a transport failure, not a turn
+      // outcome: the stream died (or never opened) before the server's
+      // own terminal arrived. The gateway run may still be executing, and
+      // its approval or question may still be live -- so nothing here may
+      // treat the turn as over. No phase freeze (`done` would render
+      // in-flight tools as "Stopped" and the bubble as finished), no
+      // `stopped`, no `error`, and above all no settleBubbleCards:
+      // settling the cards is what removes the only controls that can
+      // unblock that run. The partial text stays on the bubble and the
+      // cards stay live and answerable.
+      if (ev.synthetic) {
+        bubble.transportLost = ev.error || 'the stream ended before the turn finished'
+        setBubbles([...bubblesRef.current])
+        // Nothing else may follow: no phase freeze (`done` would render
+        // in-flight tools as "Stopped" and the bubble as finished), no
+        // `stopped`, no `error`, and above all no settleBubbleCards --
+        // settling the cards is what removes the only controls that can
+        // unblock a run that may still be executing. The caller then asks
+        // the server whether a run was left behind rather than asserting
+        // one (see the streams' own callbacks).
+        return
+      }
+      // Past this point the terminal is the server's own, so the turn
+      // really is over.
+      setPhase(bubble, 'done')
+      // A stopped turn is neither a failure nor a normal completion, so
+      // it sets `stopped` and leaves `error` empty.
+      if (ev.stopped) bubble.stopped = true
+      else if (ev.error) bubble.error = ev.error
+      // The turn is over, so any card it left parked is dead -- the server
+      // settled those records. Its own *_resolved events are not reliable
+      // here (they race the stream's close), so the terminal settles them
+      // too; see settleBubbleCards.
+      settleBubbleCards(bubble)
+      return
+    }
   }
 
   async function sendMessage() {
@@ -665,38 +1132,38 @@ export function useChatThread({
     if (sendingRef.current) return
     const text = el.value.trim()
     if (!text) return
-    // A banner Stop is in flight for the session on screen, so its turn is
+    // A composer Stop is in flight for the session on screen, so its turn is
     // still running server-side and its outcome is not known yet. Refusing here
     // keeps this send from racing it: the stop-then-send branch below would find
     // the stop already in flight and abandon the send anyway, retiring the
-    // banner and, with it, the running turn's only Stop control. The composer's
-    // Send is disabled and the banner's Stop reads "Stopping…" for the same
+    // status and, with it, the running turn's only Stop control. The composer's
+    // Send is disabled and the header reads "Stopping…" for the same
     // window, so this is not a click swallowed in silence; and it is
     // deliberately not a queue -- the text stays in the box, and Enter again
     // once the stop answers sends it.
     if (stoppingElsewhere) return
-    // `streaming` and `bannerUp` are the same situation from the send's point of
-    // view: a turn is running for the session on screen and this send is the
-    // user redirecting it. A banner send has to take the stop-then-send route
-    // too, not just the streaming one. Left on the plain path it gets one of two
-    // wrong outcomes, neither of them a refusal the user could act on: the
+    // `streaming` and `noStreamTurn` are the same situation from the send's
+    // point of view: a turn is running for the session on screen and this
+    // send is the user redirecting it. A send in this state has to take the
+    // stop-then-send route too, not just the streaming one. Left on the plain
+    // path it gets one of two wrong outcomes, neither of them a refusal the
     // pre-reload stream is still registered server-side, so the POST is refused
     // with a raw 409; or that stream has closed while the run has not, and the
     // gateway's default queueMode steers the text into the running turn -- no
     // stop, no new turn, and the message swallowed, which is the steering
     // behaviour the design declares a non-goal. `/abort` answers only once the
     // session has settled, so the send that follows it can do neither. (A
-    // turnCheckFailed banner takes the same route: the check failed, so a turn
+    // turnCheckFailed state takes the same route: the check failed, so a turn
     // may well be running, and an abort is a no-op when none is.)
-    if (streaming || bannerUp) {
+    if (streaming || noStreamTurn) {
       // Redirect: stop the running turn first. The server only answers once the
       // turn has settled, so the send below cannot hit the 409 guard. What
-      // happens when the stop does not take is decided below, per banner: a
+      // happens when the stop does not take is decided below, per state: a
       // confirmed turn keeps the text and the Stop button, the un-checkable one
       // sends anyway.
       //
       // The guard is held for the whole stop-then-send sequence -- including the
-      // banner's history reload -- and released on every exit path: the
+      // state's history reload -- and released on every exit path: the
       // abandoned redirect below, the throw out of the stop, and the send that
       // follows. It has to span the reload too. The stop settling to the
       // textarea being cleared is where the composer looks most idle: nothing
@@ -720,13 +1187,13 @@ export function useChatThread({
       // switched to. The re-check is what makes the switch win; a check only
       // before the send cannot see a switch that has not happened yet.
       const genAtSend = streamGenRef.current
-      // The banner's own Stop control is on screen with nothing to show for the
-      // wait, so the round trip is made visible the same way the banner's Stop
-      // makes it visible: the composer's Send is disabled and the banner reads
-      // "Stopping…" for the whole sequence, reload included. Held here rather
+      // The Stop control is on screen with nothing to show for the wait, so the
+      // round trip is made visible the same way the header's status is: the
+      // composer's Send is disabled and the header reads "Stopping…" for the
+      // whole sequence, reload included. Held here rather
       // than left to `stopTurn`/`stopElsewhere`, which release it as soon as the
       // abort answers -- before the reload that is the rest of the wait.
-      const holdVisibleStop = bannerUp && !!currentSessionId
+      const holdVisibleStop = noStreamTurn && !!currentSessionId
       if (holdVisibleStop) setStoppingSession(currentSessionId)
       sendingRef.current = true
       let stopped = false
@@ -742,14 +1209,14 @@ export function useChatThread({
           // still running is the 409-or-silent-steer outcome the stop-then-send
           // route exists to prevent.
           //
-          // The "could not check" banner is the exception, and it is the state
+          // The "could not check" state is the exception, and it is the state
           // that would otherwise be a dead end. Nothing there confirmed a turn,
           // and the stop is refused for the same reason the check failed -- a
-          // gateway channel this process cannot use -- so the banner's Stop
+          // gateway channel this process cannot use -- so an abort from here
           // provably cannot work either. The send is then the only request left
           // that re-dials the channel (it is the turn path that calls `conn`,
           // see the API's PreTurn), and refusing it leaves no in-page recovery
-          // at all: the user retries, reloads, and lands on the same banner,
+          // at all: the user retries, reloads, and lands on the same status,
           // because the next /turn check fails the same way. So it falls through
           // to the ordinary send below.
           //
@@ -760,8 +1227,8 @@ export function useChatThread({
           // knowingly, and only here: a confirmed turn never falls through, and
           // the alternative is a state whose only exit is "New chat".
           if (!turnCheckFailed) return
-        } else if (bannerUp) {
-          // The banner's turn had no stream in this view, so nothing in it ever
+        } else if (noStreamTurn) {
+          // That turn had no stream in this view, so nothing in it ever
           // carried that turn's stopped marker: the only record of what happened
           // is the history the abort has just persisted. Re-render it -- with
           // `stoppedTurnsRef` marking its own row -- before the new turn's
@@ -780,7 +1247,7 @@ export function useChatThread({
     // so the local stopped marker no longer describes it: a later history render
     // must not mark the new turn stopped.
     if (currentSessionId) stoppedTurnsRef.current.delete(currentSessionId)
-    // This view is about to drive its own turn: the without-a-stream banner
+    // This view is about to drive its own turn: the no-stream turn status
     // describes the turn being left behind, and would otherwise reappear when
     // the new stream ends.
     clearTurnElsewhere()
@@ -788,30 +1255,35 @@ export function useChatThread({
     // reload above may have set new bubbles that React has not re-rendered yet,
     // and the ref would still hold the pre-reload list -- dropping exactly the
     // stopped turn that reload exists for.
-    const bubble: BubbleMsg = { kind: 'assistant', tools: [], thinking: true }
-    setBubbles((prev) => [...prev, { kind: 'user' as const, text, tools: [], thinking: false }, bubble])
+    const bubble: BubbleMsg = { kind: 'assistant', items: [], thinking: true }
+    setBubbles((prev) => [...prev, { kind: 'user' as const, text, items: [], thinking: false }, bubble])
     el.value = ''
     el.style.height = 'auto'
     requestAnimationFrame(scrollThread)
 
     const gen = ++streamGenRef.current
     const stale = () => streamGenRef.current !== gen
-    // The session this stream turned out to be for. A brand-new chat has no id
-    // at send time -- the server mints one and reports it in message_start --
-    // so the send-time `currentSessionId` cannot name it. Needed by the
-    // synthesized terminal below, which carries no sessionId of its own.
-    let turnSession = currentSessionId
+    // The conversation this send is for. A brand-new chat has no id yet, so
+    // this view names it: the key goes in the path, and this POST is also the
+    // moment the conversation is created. The server canonicalises it and
+    // message_start below reports the canonical form.
+    const proposedKey = currentSessionId ?? newConversationKey()
+    // The session this stream turned out to be for. A brand-new chat names
+    // itself with a short key that the server canonicalises, so the canonical
+    // form still only arrives in message_start. Needed by the synthesized
+    // terminal below, which carries no sessionId of its own.
+    let turnSession = proposedKey
     const controller = new AbortController()
     abortRef.current = controller
     setStreaming(true)
 
     try {
       await streamSSE(
-        '/api/v1/messages',
+        sessionPath(proposedKey, '/messages'),
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'X-CubePilot-User': user },
-          body: JSON.stringify({ sessionId: currentSessionId, content: text }),
+          headers: { 'Content-Type': 'application/json', 'X-CubePilot-User': getCurrentUser() },
+          body: JSON.stringify({ content: text }),
         },
         (_evName, ev) => {
           if (stale()) {
@@ -832,7 +1304,7 @@ export function useChatThread({
             // exception: it is a transport failure, not the superseded turn
             // ending, so it closes nothing (see the handler below) and the
             // session is not re-checked -- this view has left that session, and
-            // dropStream already retired its banner. Turn *output* is different
+            // dropStream already retired its status. Turn *output* is different
             // and stays dropped: deltas, tool calls and fresh pending cards
             // carry content from the superseded turn's own conversation, which
             // is exactly what the user redirected away from. The session-switch
@@ -850,134 +1322,13 @@ export function useChatThread({
             }
             return
           }
-          if (ev.type === 'agent_thinking') {
-            setPhase(bubble, 'thinking')
-            return
-          }
-          if (ev.type === 'tool_call') {
-            setPhase(bubble, 'tools')
-            bubble.tools.push({ name: ev.name, cmd: toolArgsDisplay(ev.arguments), callID: ev.callId || '', done: false })
-            return
-          }
-          if (ev.type === 'tool_result') {
-            setPhase(bubble, 'tools')
-            // Attach unconditionally (an empty output is still a result): the
-            // call must be marked done even when the tool returned nothing.
-            attachToolResult(bubble.tools, ev.callId || '', ev.output || '')
-            return
-          }
-          if (ev.type === 'approval_pending') {
-            // A write is parked awaiting the human (issue #20). Show the card
-            // immediately rather than waiting for the next 1s ticker render.
-            setPhase(bubble, 'tools')
-            bubble.confirm = {
-              sessionId: ev.sessionId || currentSessionId || '',
-              approvalId: ev.callId || '',
-              command: ev.command || '',
-              level: ev.level || 'write',
-              message: ev.message,
-            }
-            syncAllowAlways()
-            setBubbles([...bubblesRef.current])
-            requestAnimationFrame(scrollThread)
-            return
-          }
-          if (ev.type === 'approval_resolved') {
-            if (bubble.confirm && (!ev.callId || bubble.confirm.approvalId === ev.callId)) {
-              bubble.confirm.resolved = true
-              // `approved` is a *bool on the wire: absent means nobody decided
-              // this -- the turn was stopped while the write was parked -- and
-              // that is not the same as the explicit false of a rejection.
-              // Copying it only when present leaves the card reading "Stopped"
-              // instead of painting the user a red "Rejected" they never chose.
-              if (ev.approved !== undefined) bubble.confirm.approved = ev.approved
-              bubble.confirm.busy = false
-              setBubbles([...bubblesRef.current])
-            }
-            return
-          }
-          if (ev.type === 'question_pending') {
-            // The agent's ask_user tool is parked on a human answer (issue
-            // #161). Show the question card immediately; its tool card is
-            // suppressed server-side so this is the only surface for it.
-            if (ev.question && ev.question.questions?.length) {
-              setPhase(bubble, 'tools')
-              bubble.questions = [
-                ...(bubble.questions || []),
-                newBubbleQuestion(
-                  ev.sessionId || currentSessionId || '',
-                  ev.callId || '',
-                  ev.question.questions,
-                  ev.question.timeoutSeconds,
-                ),
-              ]
-              setBubbles([...bubblesRef.current])
-              requestAnimationFrame(scrollThread)
-            }
-            return
-          }
-          if (ev.type === 'question_resolved') {
-            // Settle only the matching card: another question of this turn may
-            // still be open.
-            const q = (bubble.questions || []).find((x) => !ev.callId || x.questionId === ev.callId)
-            if (q) {
-              q.resolved = true
-              q.outcome = ev.message || 'answered'
-              q.busy = false
-              setBubbles([...bubblesRef.current])
-            }
-            return
-          }
-          if (ev.type === 'message_delta') {
-            setPhase(bubble, 'streaming')
-            bubble.text = (bubble.text || '') + (ev.delta || '')
-            return
-          }
-          if (ev.type === 'text_replace') {
-            // Snapshot superseding earlier text (e.g. commentary rewritten after
-            // a tool ran): replace, never append (issue #130).
-            setPhase(bubble, 'streaming')
-            bubble.text = ev.delta || ''
-            return
-          }
-          if (ev.type === 'message_done') {
-            // A synthesized terminal is a transport failure, not a turn
-            // outcome: the stream died (or never opened) before the server's
-            // own terminal arrived. The gateway run may still be executing, and
-            // its approval or question may still be live -- so nothing here may
-            // treat the turn as over. No phase freeze (`done` would render
-            // in-flight tools as "Stopped" and the bubble as finished), no
-            // `stopped`, no `error`, and above all no settleBubbleCards:
-            // settling the cards is what removes the only controls that can
-            // unblock that run. The partial text stays on the bubble and the
-            // cards stay live and answerable.
-            if (ev.synthetic) {
-              bubble.transportLost = ev.error || 'the stream ended before the turn finished'
-              setBubbles([...bubblesRef.current])
-              // The turn may still be running with no stream of this view's
-              // own, which is exactly the state the banner describes -- and the
-              // banner's Stop is then the only control that can end it. Ask the
-              // server rather than assert it: a run that really did settle
-              // answers `active: false` and raises no banner. The check is
-              // issued only for the current stream (a superseded one has left
-              // its session behind, and dropStream already retired that
-              // banner).
-              if (!stale() && turnSession) void checkTurnElsewhere(turnSession, streamGenRef.current)
-              return
-            }
-            // Past this point the terminal is the server's own, so the turn
-            // really is over.
-            setPhase(bubble, 'done')
-            // A stopped turn is neither a failure nor a normal completion, so
-            // it sets `stopped` and leaves `error` empty.
-            if (ev.stopped) bubble.stopped = true
-            else if (ev.error) bubble.error = ev.error
-            // The turn is over, so any card it left parked is dead -- the server
-            // settled those records. Its own *_resolved events are not reliable
-            // here (they race the stream's close), so the terminal settles them
-            // too; see settleBubbleCards.
-            settleBubbleCards(bubble)
-            return
+          applyTurnEvent(bubble, ev)
+          // A synthesized terminal says the transport died, not that the turn
+          // did: the run may still be executing server-side with no stream of
+          // this view's own, which is what the header describes. Ask the server
+          // rather than assert it.
+          if (ev.type === 'message_done' && ev.synthetic && !stale() && turnSession) {
+            void checkTurnElsewhere(turnSession, streamGenRef.current)
           }
         },
         controller.signal,
@@ -1004,22 +1355,46 @@ export function useChatThread({
     }
   }
 
-  // decide sends the human's answer for a pending write confirmation
-  // (issue #20 / #116). "allow-always" approves this once and records the
+  // decide sends the human's answer for one pending write confirmation
+  // (issue #20 / #116 / #226). "allow-always" approves this once and records the
   // command as a learned grant for the user, so it auto-passes from then on;
-  // the instance allowlist is not touched. POSTing resolves the gateway
-  // approval; the SSE stream then carries the resumed turn.
-  async function decide(confirm: BubbleConfirm, decision: 'approve' | 'reject' | 'allow-always') {
+  // "allow-turn" approves this once and lets the platform resolve the rest of
+  // the current turn without asking. Neither touches the instance allowlist.
+  // POSTing resolves the gateway approval; the SSE stream then carries the
+  // resumed turn.
+  //
+  // The request names the card it came from. A session can hold several pending
+  // approvals, so an answer addressed by session alone settles whichever one the
+  // platform looks up rather than the one the human clicked.
+  async function decide(
+    confirm: BubbleConfirm,
+    decision: 'approve' | 'reject' | 'allow-always' | 'allow-turn',
+  ) {
     const session = confirm.sessionId || currentSessionId
     if (!session) {
       confirm.error = 'no session'
+      return
+    }
+    if (!confirm.approvalId) {
+      // A card with no id cannot be answered without guessing which approval was
+      // meant, which is the guess this endpoint no longer makes.
+      confirm.error = 'this card carries no approval id'
       return
     }
     confirm.busy = true
     confirm.error = ''
     setBubbles([...bubblesRef.current])
     try {
-      const res = await api.postApproval(session, decision)
+      const res = await api.postApproval(session, confirm.approvalId, decision)
+      // The response names the approval the platform settled. A card that was not
+      // the one settled is left alone rather than painted approved: the click
+      // did not decide it, and saying otherwise is the lie this whole change
+      // exists to remove. The card goes back to being answerable -- which it is,
+      // since the approval it names is still pending on the platform's side.
+      if (res.approvalId && res.approvalId !== confirm.approvalId) {
+        confirm.error = `the platform settled a different approval (${res.approvalId})`
+        return
+      }
       confirm.resolved = true
       confirm.approved = decision !== 'reject'
       // The approval itself went through, but recording the durable grant did
@@ -1028,13 +1403,20 @@ export function useChatThread({
       if (decision === 'allow-always' && res.allowlisted === false) {
         showToast('Approved, but the command was not added to your allowlist -- it will ask again.')
       }
+      // The approval went through, but the platform could not bind it to a live
+      // turn (for example after a restart), so only this command ran and the
+      // rest of the turn will ask. Saying nothing would promise more than the
+      // platform can deliver.
+      if (decision === 'allow-turn' && res.turnAllowed === false) {
+        showToast('Approved this command only; this turn cannot be auto-approved.')
+      }
     } catch (e) {
-      // 404 is the card having been settled underneath the click: the turn was
-      // stopped and the settle deleted the record, or it expired. The click lost
-      // that race, so the card is closed -- neutrally, with no decision recorded
-      // -- rather than left offering buttons that cannot work or reporting a
-      // failure the user did not cause.
-      if (e instanceof ApiError && e.status === 404) {
+      // 404 and 409 are the card having been settled underneath the click: the
+      // turn was stopped and the approval is gone, it expired, or another client
+      // answered it first. The click lost that race, so the card is closed --
+      // neutrally, with no decision recorded -- rather than left offering
+      // buttons that cannot work or reporting a failure the user did not cause.
+      if (e instanceof ApiError && (e.status === 404 || e.status === 409)) {
         confirm.resolved = true
         confirm.approved = undefined
       } else {
@@ -1057,6 +1439,21 @@ export function useChatThread({
     } else {
       q.picked[item.questionId] = cur.length === 1 && cur[0] === label ? [] : [label]
     }
+    // Choosing an option is the whole answer to that question, so it drops the
+    // text typed as the other form of it.
+    delete q.free[item.questionId]
+    q.error = ''
+    setBubbles([...bubblesRef.current])
+  }
+
+  // typeAnswer records the human's own answer for a question. It replaces the
+  // selection rather than joining it: the card treats them as alternatives. The
+  // gateway rejects more than one value on a single-select question and allows
+  // mixing on a multiSelect one, but this card applies the same rule to both.
+  // Text that is empty once trimmed is no answer at all, so the selection stays.
+  function typeAnswer(q: BubbleQuestion, item: QuestionItem, text: string) {
+    q.free[item.questionId] = text
+    if (text.trim()) delete q.picked[item.questionId]
     q.error = ''
     setBubbles([...bubblesRef.current])
   }
@@ -1075,7 +1472,12 @@ export function useChatThread({
     q.error = ''
     setBubbles([...bubblesRef.current])
     try {
-      await api.postQuestion(session, q.questionId, q.picked)
+      // The answer is whatever the card settled on per question: the labels the
+      // human picked, or the text they typed instead. The server relays it
+      // unchanged -- it does not know the gateway's answer semantics.
+      const answers: Record<string, string[]> = {}
+      for (const it of q.items) answers[it.questionId] = answerFor(q, it)
+      await api.postQuestion(session, q.questionId, answers)
       q.resolved = true
       q.outcome = 'answered'
     } catch (e) {
@@ -1162,7 +1564,7 @@ export function useChatThread({
     bubbles,
     loadingHistory,
     streaming,
-    bannerUp,
+    noStreamTurn,
     runningElsewhere,
     turnCheckFailed,
     stoppingElsewhere,
@@ -1180,6 +1582,7 @@ export function useChatThread({
     dismissTurnCheck,
     decide,
     pick,
+    typeAnswer,
     submitQuestion,
     dismissQuestion,
   }

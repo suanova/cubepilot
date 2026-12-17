@@ -33,7 +33,7 @@
 3. 一个 Runtime 接口、一个实现：平台依赖 `AgentRuntime`，当前唯一实现是 `OpenClawRuntime`。
 4. 工具用 **OpenClaw 原生 skill + exec kubectl** 执行（用户最小权限 + RBAC 兜底）；写操作加**尽力而为的简单 HITL**（命令匹配命中即确认，不保证防住所有变体）。MCP Gateway 是阶段二统一执行边界，阶段一不建。
 5. 能力分两层：generic（kubectl 执行 + schema 发现，零登记）+ skill（经**技能市场**发布、一键安装的 SKILL.md 目录）。不单独建 Model CRD——模型 provider 内联在 AgentTemplate 的 `providers` 列表（每个 provider 一份端点/凭据，服务多个模型 id，支持外部端点）。
-6. 声明配置在控制面，私有状态在 PVC：PVC 不作为 Agent 配置真源。
+6. 声明配置在控制面，私有状态在 PVC：PVC 不作为 Agent 配置真源。平台渲染进 workspace 的内容由平台收敛（§3.7），其余 workspace 内容归 Agent。
 
 ---
 
@@ -136,7 +136,7 @@ spec:
 
 ## 3.2 AgentInstance
 
-每个用户有一个 AgentInstance，保存受模板约束的用户配置和运行状态。
+用户按需创建 AgentInstance（一个用户对一个模板至多一个），保存受模板约束的用户配置和运行状态。平台自身不预建实例：没有实例就没有该用户的凭据。
 
 ```yaml
 apiVersion: ai.cubestack.io/v1alpha1
@@ -160,7 +160,7 @@ status:
 
 可覆盖的字段：模型选择（`selectedModel`，从模板 providers 的模型 ref 里选）、skill 子集（`enabledSkills`）、`userInstructions`，以及审批策略覆盖（`approvalPolicy`，缺省空 = 继承模板默认）与自有 allowlist（`allowlist`，空 = 继承模板有效默认）。**通用继承规则（inherit-or-own）**：实例字段空/缺省 = live 继承模板默认（模板更新流入）；整表类字段（`enabledSkills`）在用户首次显式编辑时才物化为自有值，此后该字段权威、模板更新不再流入；文本类（`userInstructions`）天然隔离（追加在模板指令之后）。**`allowlist` 不是 inherit-or-own**：有效 allowlist = 平台内置 ∪ 模板 `allowlist` ∪ 实例自有条目 ∪ 用户学到的授权，恒为并集——实例条目为空表示「不额外增加」，非空也只是增加，实例无法删掉内置项，平台加固内置列表后也不需要用户做任何事；自有条目**只含 AgentView 手写的规则**（PUT 整表覆盖，须回传要保留的每一条），聊天里 allow-always 学到的授权不进实例 `spec`，而是记在每用户的 grants ConfigMap 里（学习结果是记录态，吊销只删该条授权，不动实例条目）。切换模型 = 改 `selectedModel` → 重新解析并注入（§4 配置注入）；skill 类变更靠文件监听热重载，其余配置变更不支持热重载时退化为重启 OpenClaw（会话与记忆在 PVC，不丢失）。`userInstructions` 仅追加用户偏好，最终指令由平台安全与执行约束、模板 `instructions`、用户指令依次组合；它不能删除、替换或降低模板中的安全边界、工具规则和身份限制，也不得扩大模板定义的能力或权限。
 
-**实例开通（自服务）**：用户通过 Portal「Agent 配置」页或 `POST /api/v1/instances` 开通自己的实例（owner 恒为请求者，服务端强制，防越权；读列表同样只返回自己的实例）。重复开通幂等返回已存在实例，不重复拉起 Pod/PVC。operator 控制器负责后续生命周期（Pod/PVC/Service 创建与自愈），API 只写 AgentInstance CR。阶段一预置用户（values 配置的 bootstrap 名单）由 operator 启动时创建；生产环境不依赖该名单，管理员在页面上开通或 `kubectl apply` 均可。
+**实例开通（自服务）**：用户通过 Portal「Agent 配置」页或 `POST /api/v1/instances` 开通自己的实例（owner 恒为请求者，服务端强制，防越权；读列表同样只返回自己的实例）。重复开通幂等返回已存在实例，不重复拉起 Pod/PVC。operator 控制器负责后续生命周期（Pod/PVC/Service 创建与自愈），API 只写 AgentInstance CR。平台不预建实例，也没有用户名单：**实例本身就是开通动作**，身份只发给拥有实例的用户（谁能在页面上开通，谁就得到对应的 per-user 身份）。
 
 ## 3.3 模型 provider（内联，无独立 CRD）
 
@@ -243,9 +243,10 @@ spec:
   instruction: |
     以只读方式巡检集群（get/list/watch/logs）：检查节点 Ready 与压力、
     GPU 健康、异常 Pod、PVC 使用率与平台组件；异常附证据链并按 P0/P1/P2 分级；禁止写操作。
-    巡检范围：{{scope}}。
+    巡检范围：{{scope}} 内的 {{target}}。
   paramsSchema:
-    - { name: scope, default: All, enum: [All, NodePool, Project] }
+    - { name: scope, default: all, enum: [all, node-pool, project] }
+    - { name: target, default: all }        # node-pool / project 时指明是哪一个，all = 全部都查
   requiredPermissions: { level: ClusterRead }
   skills: [cluster-inspection]              # 声明任务所需 skill（执行时解析当前版本）
   defaultCron: "0 2 * * *"                # 创建向导的默认调度提示；以 Task.cron 为准
@@ -287,6 +288,23 @@ status:
 
 模板只回答「做什么」，调度与归属放在 Task 上。`templateRef` 只存名字、不钉版本，执行时解析当前模板（模板更新下次执行生效，不影响正在跑的一次）；因此 Task 上**不固化 skill 版本**——审计由 TaskRun 在运行时记录实际用到的 revision（见 §7）。`params` 只能覆盖模板 `paramsSchema` 允许的参数。阶段一每用户只有一个 `cubepilot` 实例，可从 `owner` 推导，故不写 `agentInstanceRef`（阶段二多 Agent 时再加回）。每次执行前，Scheduler 重新验证用户有效性与授权；失败时写入 TaskRun，不执行工具操作。
 
+平台预置一组模板作为起点（bootstrap 按「没有就建」种下，已存在的 CR 不被覆盖，因此运维改过的模板不会被平台改回去）。带默认调度的自动跑，没有调度的（`cluster-health-check`、`model-deployment-check`）只能手动触发——它们本来就是「出事了」或「动手前」才跑的：
+
+| 模板 | 用途 | 默认调度 | 依赖 skill |
+|---|---|---|---|
+| `daily-inspection` | 每日全量巡检：节点/Pod/存储/平台组件 + AI 智能巡检 | `0 2 * * *` | `cluster-inspection` |
+| `cluster-health-check` | 现场定性排查：节点状况、控制面、异常 Pod、Warning 事件，只报当前有问题的 | 手动 | `cluster-inspection` |
+| `gpu-inspection` | GPU 节点巡检：显卡清单、可分配 vs 已分配、device plugin 健康、卡位泄漏与硬件报错 | `0 3 * * *` | `cluster-inspection`、`kubectl-platform` |
+| `inference-validation` | 推理服务端到端验证：引用解析、副本就绪、端点可达、真实请求 | `0 4 * * *` | `cubestack-platform` |
+| `model-deployment-check` | 部署前预检：模型存储可达、RuntimeProfile 接受该模型、GPU 容量与配额 | 手动 | `cubestack-platform` |
+| `resource-analysis` | 集群资源分析：各节点池余量、Top 消耗方、空占的 GPU、碎片化与趋势 | `0 8 * * 1` | `cluster-inspection`、`kubectl-platform` |
+
+模板里声明的参数必须在 `instruction` 中以 `{{name}}` 出现：参数只在渲染时插值，没有占位符的参数等于向导上一个不起作用的下拉框。`defaultCron` 只是创建向导的默认值，留空即「只能手动触发」。
+
+预置模板以 YAML 文件维护在 `internal/controller/presets/tasktemplates/`（一个文件一个模板，**文件名即 CR 名**），构建时嵌入、**严格解码**：字段名写错、键写重复都直接报错，而不是静默丢弃 —— 这是 Go 字面量原本由编译器给的保证，也是这次从代码改成文件的先决条件。`cubepilot/builtin` 等标签由加载器统一打，不写在每个文件里（「是否预置」是文件位置的性质，不是单文件的字段）。代价是文件形式多出一类 Go 代码不可能有的静默失败：**删掉一个文件照样构建成功，只是少一个预置**，所以有一份固定名单的测试盯着名单本身。
+
+`gpu-inspection` 与 `inference-validation` 的方法写在 `instruction` 里，不为它们新立 skill。它们要做的事——先发现集群真正使用的显卡资源名、Quantity 是字符串不能直接求和、服务 `Running` 不等于在服务——是这两个任务自带的步骤，不是跨对话复用的领域知识。写在 instruction 里还有个实际好处：模板自足，判据不随「这个 skill 有没有被启用」漂移。代价是这两条 instruction 偏长，这个代价是明知接受的。新领域知识该进 skill 时仍然进 skill。
+
 ## 3.6 数据真源
 
 | 数据 | 真源 | 说明 |
@@ -298,6 +316,31 @@ status:
 | 工具调用索引、确认决定、trajectory | —（阶段一不落） | 阶段二 MCP Gateway / 审计体系落地后引入 |
 
 启动时，将 AgentTemplate、AgentInstance、Skill 合并为不可变 `ResolvedAgentConfig` 注入 Runtime（§4 配置注入）；模型 provider（名 + 端点 + 凭据引用 + 它服务的模型 id 列表）内联在 AgentTemplate.providers。PVC 不是配置真源。
+
+## 3.7 工作区内容的归属与收敛
+
+同一份 workspace 里有两方在写：平台渲染的内容（skill 目录、AGENTS.md 的托管段、`openclaw.json`）和 Agent 自己的内容（它有 `exec`，能写 workspace 里的一切）。判据只有一条：
+
+> **带平台标记的产物归平台，每个 poll（默认 10s）与平台状态对齐；没有标记的归 Agent，平台不读、不写、不删。**
+
+| 产物 | 平台侧真源 | pod 侧副本 | 对齐方式 |
+|---|---|---|---|
+| skill 目录 | Skill CR + 技能仓库 tar | `workspace/skills/<name>/` | 每 poll 比对**从 tar 推导的树指纹**，不符即重取重解压；解析身份（revision / tar 路径 / sha256）变化同样重取 |
+| AGENTS.md 托管段 | 内嵌人设 + 解析出的 instructions | 两个标记之间 | 每 poll 与磁盘比对后重写 |
+| `openclaw.json` | AgentTemplate.providers（平台渲染） | `~/.openclaw/openclaw.json` | 每 poll 读磁盘字节比对 |
+
+支撑它的四条：
+
+1. **信任锚只能来自平台侧**：`skills/<name>/.cubepilot.json` 只作归属记录与诊断，**只读它的存在性、绝不读它的值**——值写在 Agent 可写目录里，读它等于信一个可以被改写的东西。
+2. **标记缺失本身算 drift**：平台会把归属记录重新写上，因此不存在"永久脱管"的目录。
+3. **失败方向是"保留现状 + 下轮重试"**：仓库不可达时不清内容；技能装不上不阻塞网关启动；模板绕过 API 给出超预算内容时保留上一份好文件。
+4. **预算两端口径一致**：API 校验的就是渲染端要写的那份（模板 + 用户合成后），因此 API 接受的一定能落地。
+
+平台**不**承诺一致的三类，归 Agent：`SOUL.md`（语气）、托管段之外的内容、`USER.md`/`MEMORY.md` 以及 Agent 自建的 skill。平台换代对它们不生效——这与 OpenClaw 自身的语义一致（SOUL/MEMORY 属于 Agent，服从更高优先级的指令）。
+
+已知边界：收敛窗口是一个 poll（不是实时）；平台 skill 文件在 pod 内为只读（`0444`，tar 携带嵌入源的 mode），Agent 需先 `chmod` 才能改，而文件 mode 不参与判据（只 chmod 不算 drift、chmod 后改内容算）；平台 skill 名优先，Agent 自建目录与之同名时会被平台覆盖。
+
+完整论证与取舍见 `docs/superpowers/specs/2026-09-24-workspace-artifact-ownership-design.md`。
 
 ---
 
@@ -316,7 +359,9 @@ interface AgentRuntime {
 }
 ```
 
-统一事件：`message_start`、`agent_thinking`、`message_delta`、`text_replace`、`tool_call`、`tool_result`、`confirm_pending`、`confirm_resolved`、`message_done`。
+统一事件：`message_start`、`agent_thinking`、`message_delta`、`text_replace`、`narration`、`tool_call`、`tool_result`、`confirm_pending`、`confirm_resolved`、`message_done`。
+
+其中 `narration` 承载 agent 在工具之间说的话（"发现了什么、接下来做什么"）：网关的 `chat` 通道按设计**只发最终答复**，解说由网关自己改写为 `agent` 通道上的 `stream=item, kind=preamble` 事件（控制台 UI 读的就是它），投影器把它接成 `narration`。`text` 是整段快照、按 `blockId` 替换，且与答复字段严格分开——答复的三处既有语义（stopped 轮次判定、answer panel、"Final result" 标签）都只认 `text`。
 
 `ResolvedAgentConfig` 包含模型 ref（`<provider>/<modelId>`，来自内联 provider 清单）、系统指令、启用的 skill 列表、用户身份、凭据挂载位置、PVC 路径；不包含明文密钥。
 
@@ -369,6 +414,8 @@ schema 发现：runtime Pod 挂**两个 kubeconfig**——用户 kubeconfig（�
 - 凭据由平台托管为 Secret，以文件挂载或短期令牌注入 Pod；Template、Instance、PVC 和审计记录中不存明文密钥。
 - 模型 provider 的端点与凭据内联在 AgentTemplate 的 `providers` 里（每条含 endpoint；credentialRef 可选，不需要凭据的 provider 没有），凭据引用 Secret、不落明文。用户自带模型凭据属于扩展项。
 - 每实例独占 Pod 和 PVC，使用非 root、`readOnlyRootFilesystem`、`seccomp RuntimeDefault`、`drop ALL capabilities`、资源限制；egress 白名单延后（依赖 CNI 网络策略，模型端点需按实例动态放行）。
+
+当前实现的信任边界、授权路径与未落地能力见 [security-model.md](./security-model.md)。
 
 ---
 
@@ -428,7 +475,7 @@ TaskRun 至少记录：Task UID、AgentInstance、Template revision（运行时�
 本设计是这条线上的第一站。
 
 ```text
-现在（本设计）：每个用户一个内置 cubepilot
+现在（本设计）：内置 cubepilot 模板，用户按需实例化
     平台能力 API 化，Agent 只做理解、规划、汇总；平台负责执行、授权、记录。
     │
     ├──► 阶段二：Agent 一等对象落地
@@ -500,7 +547,7 @@ TaskRun 至少记录：Task UID、AgentInstance、Template revision（运行时�
 | 每用户实例 | 一个 `cubepilot` 模板，每用户一个 Pod + PVC | 用户间物理隔离；会话/记忆跨重启保留 |
 | 平台资源操作 | OpenClaw skill + exec kubectl（用户最小权限 + RBAC 兜底）+ schema 发现（两个 kubeconfig + 内置 skill） | **自然语言创建 DevEnvironment、部署 InferenceService、查异常 Pod / GPU / 资源状态**，越权被 RBAC 拒绝 |
 | 简单 HITL | 写操作命令匹配命中即确认（尽力而为，不保证防住变体） | 常见写操作（如 `kubectl delete`）有确认，变体可能漏网（接受） |
-| 定时巡检 | TaskTemplate/Task/TaskRun，预置 `daily-inspection` | 每日自动出 P0/P1/P2 巡检报告，附证据链 |
+| 定时巡检 | TaskTemplate/Task/TaskRun，预置一组巡检与检查模板（见 §3.5） | 每日自动出 P0/P1/P2 巡检报告，附证据链；GPU 巡检、推理服务验证、升级前检查按需触发 |
 | 技能市场与配置注入 | skill 经技能市场发布/安装（Skill CRD + 共享文件卷）；提示词/模型注入配置 | 模块发布技能、用户一键安装；改模型/提示词即时生效 |
 
 ## 阶段一明确不做（缺口，待后续阶段补）

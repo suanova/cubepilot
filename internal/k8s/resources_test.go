@@ -2,12 +2,15 @@ package k8s
 
 import (
 	"strconv"
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 )
 
+// testAgentSpec returns the shared AgentSpec the resource builders are tested
+// with.
 func testAgentSpec() AgentSpec {
 	return AgentSpec{
 		Namespace:            "cubepilot",
@@ -16,6 +19,57 @@ func testAgentSpec() AgentSpec {
 		Port:                 8080,
 		AgentUser:            "alice",
 		UserKubeconfigSecret: UserKubeconfigSecretFor("alice"),
+	}
+}
+
+// TestDataPVCStorageClass pins the per-instance claim: empty follows the
+// cluster default, a configured class is written through, and the access mode
+// stays ReadWriteOnce (one Pod per instance, with a live SQLite database).
+func TestDataPVCStorageClass(t *testing.T) {
+	spec := testAgentSpec()
+	pvc := spec.DataPVCFor("data-alice", "alice", "")
+	if pvc.Spec.StorageClassName != nil {
+		t.Errorf("storageClassName = %q, want nil (cluster default)", *pvc.Spec.StorageClassName)
+	}
+
+	spec.DataStorageClassName = "ceph-rbd-ephemeral"
+	pvc = spec.DataPVCFor("data-alice", "alice", "")
+	if pvc.Spec.StorageClassName == nil || *pvc.Spec.StorageClassName != "ceph-rbd-ephemeral" {
+		t.Errorf("storageClassName = %v, want ceph-rbd-ephemeral", pvc.Spec.StorageClassName)
+	}
+	if got := pvc.Spec.AccessModes; len(got) != 1 || got[0] != corev1.ReadWriteOnce {
+		t.Errorf("accessModes = %v, want [ReadWriteOnce]", got)
+	}
+}
+
+// TestAgentPodScheduling verifies the deployment-wide nodeSelector/tolerations
+// reach the Pod the operator creates -- the chart renders no agent workload, so
+// it cannot schedule them itself.
+func TestAgentPodScheduling(t *testing.T) {
+	spec := testAgentSpec()
+	spec.NodeSelector = map[string]string{"node-role.kubernetes.io/control-plane": ""}
+	spec.Tolerations = []corev1.Toleration{{
+		Key:      "node-role.kubernetes.io/control-plane",
+		Operator: corev1.TolerationOpExists,
+		Effect:   corev1.TaintEffectNoSchedule,
+	}}
+	pod := spec.Pod("alice")
+	if got, ok := pod.Spec.NodeSelector["node-role.kubernetes.io/control-plane"]; !ok || got != "" {
+		t.Errorf("nodeSelector = %v, want the control-plane selector", pod.Spec.NodeSelector)
+	}
+	if len(pod.Spec.Tolerations) != 1 ||
+		pod.Spec.Tolerations[0].Key != "node-role.kubernetes.io/control-plane" ||
+		pod.Spec.Tolerations[0].Effect != corev1.TaintEffectNoSchedule {
+		t.Errorf("tolerations = %v, want the control-plane NoSchedule toleration", pod.Spec.Tolerations)
+	}
+}
+
+// TestAgentPodSchedulingDefault verifies an unconfigured spec leaves the Pod
+// on the cluster scheduler (empty is not the same as a zero-value selector).
+func TestAgentPodSchedulingDefault(t *testing.T) {
+	pod := testAgentSpec().Pod("alice")
+	if pod.Spec.NodeSelector != nil || pod.Spec.Tolerations != nil {
+		t.Errorf("scheduling should be empty, got %v / %v", pod.Spec.NodeSelector, pod.Spec.Tolerations)
 	}
 }
 
@@ -96,6 +150,15 @@ func TestPodForSecurityBaseline(t *testing.T) {
 	// seed-workspace is an InitContainer (writes only to the mounted PVC).
 	assertNonPrivilegedContainer(t, containerByName(t, pod, "seed-workspace"))
 	assertNonPrivilegedContainer(t, containerByName(t, pod, "supervisor"))
+
+	// The seed must not clobber what the agent wrote: only missing files are
+	// copied (OpenClaw's own workspace bootstrap does the same with
+	// writeFileIfMissing). A plain `cp -a` would overwrite AGENTS.md and SOUL.md
+	// on every pod start.
+	seed := containerByName(t, pod, "seed-workspace")
+	if len(seed.Command) != 3 || !strings.Contains(seed.Command[2], "cp -a -n ") {
+		t.Errorf("seed-workspace must copy only missing files, got %q", seed.Command)
+	}
 }
 
 // TestPodForImagePullPolicy verifies the operator's configured pull policy is

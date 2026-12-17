@@ -16,6 +16,36 @@ export interface ToolCallVM {
   result?: string
 }
 
+// BubbleItem is one piece of a turn, in the order the turn produced it: the
+// narration that says what the agent found and what it will do next, the tool
+// card for the command it announced, the write confirmation it had to pass, the
+// question it asked the human -- and then the next one, until it answers.
+//
+// The order is the point. Drawing a turn as "every tool card, then the text"
+// puts each card above the narration that introduced it, and a decided
+// confirmation below every card of the turn rather than beside the call it
+// gated -- so a reader cannot tell which execution was approved.
+export type BubbleItem =
+  | { kind: 'narration'; blockId: string; text: string }
+  | { kind: 'tool'; tool: ToolCallVM }
+  | { kind: 'approval'; confirm: BubbleConfirm }
+  | { kind: 'question'; question: BubbleQuestion }
+
+// toolsOf is the turn's tool calls, in order, for the readers that ask about
+// tools rather than about the turn: how many are still running, whether it ran
+// any at all.
+export function toolsOf(items: BubbleItem[]): ToolCallVM[] {
+  const out: ToolCallVM[] = []
+  for (const i of items) if (i.kind === 'tool') out.push(i.tool)
+  return out
+}
+
+// hasTools reports whether the turn ran anything, which is what decides whether
+// its reply is the takeaway of a tool log or simply the answer.
+export function hasTools(b: BubbleMsg): boolean {
+  return b.items.some((i) => i.kind === 'tool')
+}
+
 // Turn lifecycle phases; drives the per-bubble status line so the user can
 // always tell "still working" (think/tools/stream) from "finished" (done).
 export type BubblePhase = 'thinking' | 'tools' | 'streaming' | 'done'
@@ -27,6 +57,11 @@ export interface BubbleConfirm {
   command: string
   level: string
   message?: string
+  // The gateway's stamps for this approval, in epoch milliseconds. A session can
+  // hold several pending approvals at once, and a card that came back from a
+  // reload has no arrival order to sit in, so createdAtMs is what orders them.
+  createdAtMs?: number
+  expiresAtMs?: number
   resolved?: boolean // decision sent
   approved?: boolean
   busy?: boolean
@@ -43,6 +78,12 @@ export interface BubbleQuestion {
   // the API, and lets the shared 1s ticker drive it.
   deadline?: number
   picked: Record<string, string[]> // questionId -> selected option labels
+  // questionId -> the human's own answer. Kept apart from `picked` because the
+  // card treats the two as alternatives: a question takes either a label or the
+  // human's text. Mixing them is legal upstream only on a multiSelect question
+  // (the gateway rejects more than one value otherwise), and this card does not
+  // offer it.
+  free: Record<string, string>
   resolved?: boolean
   outcome?: string // answered | cancelled | expired
   busy?: boolean
@@ -64,7 +105,7 @@ export type StopEvidence =
   // produce. Only a bubble carrying exactly that text may be relabelled, so a
   // newer turn another tab started cannot be relabelled by this one.
   | { text: string }
-  // A stop with no stream of this view's own (the banner): the transcript this
+  // A stop with no stream of this view's own: the transcript this
   // view had already rendered, as `transcriptShape`. See `applyStoppedTurn` for
   // what the reload has to look like.
   | { users: string[]; lastText: string }
@@ -72,12 +113,15 @@ export type StopEvidence =
 export interface BubbleMsg {
   kind: 'user' | 'assistant'
   text?: string
-  tools: ToolCallVM[]
+  // Everything the turn produced, in order (see BubbleItem). The reply is not in
+  // here: `text` is the run's answer, which is terminal, so it always renders
+  // last -- and keeping it out of the list is what keeps the stopped-turn
+  // evidence, the headline and `superseded` reading the answer alone.
+  items: BubbleItem[]
   error?: string
   thinking: boolean // true while phase !== 'done'
   phase?: BubblePhase
   phaseAt?: number // Date.now() when the current phase started
-  confirm?: BubbleConfirm // a pending/resolved write confirmation on this bubble
   // The user stopped this turn. Its partial text is not a finished answer, so
   // the bubble reads "Stopped" rather than the green Done check (issue #166).
   stopped?: boolean
@@ -88,12 +132,40 @@ export interface BubbleMsg {
   // HITL cards are left live and answerable. Carries the reason the stream gave
   // up, for display.
   transportLost?: string
-  // Every question this turn has asked, in order. The agent can ask several in
-  // one turn (a blocked ask_user resumes, then another follows), so they are
-  // kept as a collection rather than one slot that a later question replaces --
-  // that would drop an answered card's record and, on the recovery path, the
-  // other open questions.
-  questions?: BubbleQuestion[]
+  // Commentary the gateway rewrote (`text_replace`, a snapshot that supersedes
+  // what it streamed before). Kept rather than dropped: the rewrite is what the
+  // reply reads now, and the text it replaced is what the user was reading when
+  // the tool it introduces asked for their approval. Rendered as a disclosure
+  // under the reply -- the reply is what they need, not the archaeology.
+  superseded?: string[]
+}
+
+// newBubbleConfirm builds the card state for one approval, from whichever wire
+// shape described it -- the approval_pending event or a restored entry from the
+// pending endpoint. Both carry these fields and both render through the same
+// path, so the projection lives here rather than twice at the call sites, stamps
+// included: without createdAtMs a restored card cannot be placed in the order
+// its siblings are in.
+export function newBubbleConfirm(
+  sessionId: string,
+  wire: {
+    approvalId: string
+    command: string
+    level: string
+    message?: string
+    createdAtMs?: number
+    expiresAtMs?: number
+  },
+): BubbleConfirm {
+  return {
+    sessionId,
+    approvalId: wire.approvalId,
+    command: wire.command,
+    level: wire.level,
+    message: wire.message,
+    createdAtMs: wire.createdAtMs,
+    expiresAtMs: wire.expiresAtMs,
+  }
 }
 
 // newBubbleQuestion builds the card state for one question event or recovery
@@ -105,18 +177,32 @@ export function newBubbleQuestion(sessionId: string, questionId: string, items: 
     items,
     deadline: timeoutSeconds ? Date.now() + timeoutSeconds * 1000 : undefined,
     picked: {},
+    free: {},
   }
 }
 
-// questionAnswered reports whether every question in the card has a selection.
+// answerFor is the answer submitted for one question: the human's own text when
+// they typed one, otherwise the labels they selected. The text is sent exactly
+// as typed, whitespace included -- the trim only decides whether there is an
+// answer at all, and canonicalization belongs to the gateway. The card never
+// combines text and labels: one question takes one answer.
+export function answerFor(q: BubbleQuestion, item: QuestionItem): string[] {
+  const typed = q.free[item.questionId] || ''
+  if (typed.trim()) return [typed]
+  return q.picked[item.questionId] || []
+}
+
+// questionAnswered reports whether every question in the card has an answer,
+// picked or typed.
 export function questionAnswered(q: BubbleQuestion): boolean {
-  return q.items.every((it) => (q.picked[it.questionId] || []).length > 0)
+  return q.items.every((it) => answerFor(q, it).length > 0)
 }
 
 // attachToolResult pairs a tool's output with the tool call that produced it:
 // exact callId when the stream carries one, otherwise the oldest call without
 // a result yet (the gateway emits tool calls and results in the same order).
-export function attachToolResult(tools: ToolCallVM[], callID: string, output: string) {
+export function attachToolResult(items: BubbleItem[], callID: string, output: string) {
+  const tools = toolsOf(items)
   const t =
     (callID && tools.find((x) => x.callID === callID)) ||
     tools.find((x) => !x.done) ||
@@ -145,20 +231,21 @@ export function attachToolResult(tools: ToolCallVM[], callID: string, output: st
 // them would take away the only controls that can unblock it. The caller
 // decides; this function must not be reached on that path.
 export function settleBubbleCards(b: BubbleMsg) {
-  if (b.confirm && !b.confirm.resolved) {
-    b.confirm.resolved = true
-    // `approved` stays undefined on purpose: nobody decided this, which renders
-    // the neutral stopped pill rather than the red "Rejected" the user never
-    // chose. A decision that did happen has already set the field.
-    b.confirm.busy = false
-  }
-  for (const q of b.questions || []) {
-    if (q.resolved) continue
-    q.resolved = true
-    // The same outcome the server's own settle publishes, so the card looks the
-    // same whether its resolved event arrived or was lost.
-    q.outcome = 'cancelled'
-    q.busy = false
+  for (const item of b.items) {
+    if (item.kind === 'approval' && !item.confirm.resolved) {
+      item.confirm.resolved = true
+      // `approved` stays undefined on purpose: nobody decided this, which renders
+      // the neutral stopped pill rather than the red "Rejected" the user never
+      // chose. A decision that did happen has already set the field.
+      item.confirm.busy = false
+    }
+    if (item.kind === 'question' && !item.question.resolved) {
+      item.question.resolved = true
+      // The same outcome the server's own settle publishes, so the card looks
+      // the same whether its resolved event arrived or was lost.
+      item.question.outcome = 'cancelled'
+      item.question.busy = false
+    }
   }
 }
 
@@ -241,14 +328,14 @@ export function statusLine(b: BubbleMsg): string {
   // cannot be waiting on a human, even when one of its cards has not been
   // settled by the stream yet (a transient the settled event closes).
   if (b.stopped) return 'Stopped'
-  if (b.kind === 'assistant' && b.confirm && !b.confirm.resolved) return 'Awaiting your approval...'
-  if (b.kind === 'assistant' && (b.questions || []).some((q) => !q.resolved)) return 'Awaiting your answer...'
+  if (b.kind === 'assistant' && hasOpenApproval(b)) return 'Awaiting your approval...'
+  if (b.kind === 'assistant' && openQuestions(b).length > 0) return 'Awaiting your answer...'
   const secs = b.phaseAt ? Math.max(0, Math.round((Date.now() - b.phaseAt) / 1000)) : 0
   switch (b.phase) {
     case 'thinking':
       return `Thinking... ${secs}s`
     case 'tools': {
-      const n = b.tools.filter((t) => !t.done).length
+      const n = toolsOf(b.items).filter((t) => !t.done).length
       return n > 0 ? `Running ${n} tool(s)... ${secs}s` : `Collating tool results / thinking... ${secs}s`
     }
     case 'streaming':
@@ -256,5 +343,109 @@ export function statusLine(b: BubbleMsg): string {
     case 'done':
       return 'Done'
   }
+}
+
+// TurnHeadline is the conversation's own state, as the header reports it. The
+// tone drives the colour, so "still working" and "finished" are distinguishable
+// without reading the text.
+export interface TurnHeadline {
+  text: string
+  tone: 'running' | 'done' | 'stopped' | 'lost' | 'error'
+}
+
+// headline is what the header says about the conversation: the state of its
+// newest turn.
+//
+// It carries the same line the bubble used to render, and that is the point of
+// moving it: a turn's state is a fact about the turn, not a paragraph of it, and
+// drawn inside the bubble it left the screen as soon as the turn produced a
+// screenful of output -- exactly when the user starts wondering whether it is
+// still going. Drawn in the header, it cannot scroll away.
+export function headline(bubbles: BubbleMsg[]): TurnHeadline | null {
+  const last = bubbles[bubbles.length - 1]
+  // A turn starts when its prompt is sent: with the prompt newest, the turn it
+  // belongs to has not begun and there is nothing to report about it.
+  if (!last || last.kind !== 'assistant') return null
+  const text = statusLine(last)
+  if (!text) return null
+  if (last.transportLost) return { text, tone: 'lost' }
+  // An error does not get its message here: it can be a paragraph, and the
+  // bubble it belongs to still carries it verbatim.
+  if (last.error) return { text: 'Failed', tone: 'error' }
+  if (last.stopped) return { text, tone: 'stopped' }
+  if (last.phase === 'done') return { text, tone: 'done' }
+  return { text, tone: 'running' }
+}
+
+// PendingCards is what the agent is blocked on, split by kind because the two
+// are answered by different controls.
+export interface PendingCards {
+  confirms: BubbleConfirm[]
+  questions: BubbleQuestion[]
+}
+
+// pendingCards collects the cards still waiting for the user.
+//
+// They are collected across the whole thread rather than read off the newest
+// bubble, because a parked write can belong to a turn several bubbles back (a
+// redirect leaves the older turn's card live; a reload restores it as a bubble
+// of its own), and it is still waiting for the user either way. Approvals are a
+// set like questions are: one turn can raise several, and each is answered on
+// its own, so the view keeps every one of them -- deduped by approval id, since
+// the same approval can reach this view twice (a live event and a restore read
+// are two independent accounts of it) -- and orders them the way the gateway
+// does, oldest first.
+export function pendingCards(bubbles: BubbleMsg[]): PendingCards {
+  const byID = new Map<string, BubbleConfirm>()
+  const questions: BubbleQuestion[] = []
+  for (const b of bubbles) {
+    for (const c of openApprovals(b)) byID.set(c.approvalId, c)
+    for (const item of b.items) {
+      if (item.kind === 'question' && !item.question.resolved) questions.push(item.question)
+    }
+  }
+  const confirms = [...byID.values()]
+  confirms.sort(byCreatedAt)
+  return { confirms, questions }
+}
+
+// byCreatedAt orders a session's cards the way the gateway lists them: oldest
+// first. It is one comparator rather than one per caller because the dock and the
+// status line must not disagree about which card is which.
+export function byCreatedAt(a: BubbleConfirm, b: BubbleConfirm): number {
+  // An unstamped card (an event from a server that sends none) sorts first
+  // rather than nowhere: it is the older convention, not a newer arrival.
+  return (a.createdAtMs ?? 0) - (b.createdAtMs ?? 0)
+}
+
+// openApprovals are the writes this turn is parked on, oldest first. A turn can
+// raise several, and each is a card of its own: the platform no longer keeps one
+// per session, so neither does this view.
+export function openApprovals(b: BubbleMsg): BubbleConfirm[] {
+  const out: BubbleConfirm[] = []
+  for (const item of b.items) {
+    if (item.kind === 'approval' && !item.confirm.resolved) out.push(item.confirm)
+  }
+  out.sort(byCreatedAt)
+  return out
+}
+
+// hasOpenApproval reports whether this turn is parked on a write at all. The
+// status line asks it of every bubble on every render -- including each streamed
+// token -- so it answers on the first match instead of building and sorting the
+// list a yes/no question does not need.
+export function hasOpenApproval(b: BubbleMsg): boolean {
+  return b.items.some((i) => i.kind === 'approval' && !i.confirm.resolved)
+}
+
+// openQuestions is what this turn is still waiting to hear from the human. A
+// turn can ask several (a blocked ask_user resumes, then another follows), so
+// they are a set rather than one slot that a later question replaces.
+export function openQuestions(b: BubbleMsg): BubbleQuestion[] {
+  const out: BubbleQuestion[] = []
+  for (const item of b.items) {
+    if (item.kind === 'question' && !item.question.resolved) out.push(item.question)
+  }
+  return out
 }
 

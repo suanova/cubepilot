@@ -62,19 +62,23 @@ func (r *questionRoutes) take(id string) (string, bool) {
 }
 
 // unsupportedQuestionReason returns "" when the Portal can render a question
-// record as a choice card, or a short reason when it cannot. Callers log the
-// reason, so a silently dropped question is diagnosable.
+// record, or a short reason when it cannot. Callers log the reason, so a
+// silently dropped question is diagnosable.
 //
 // The admin device connection receives every question.* event on the gateway,
 // not only the ones ask_user produced, so a record from another producer must
-// be filtered out rather than rendered as an ordinary choice prompt.
+// be filtered out rather than rendered as an ordinary question card.
 //
-// Note what is NOT a reason to drop a record: isOther. It reads like "the human
-// may answer something else", which sounds like an unsupported variant, but
-// ask_user's own normalizer stamps isOther:true on every question it emits
-// (ask-user-tool-normalization.ts) -- it is how the tool declares that free
-// text is offered alongside the options, so treating it as unsupported rejects
-// the entire feature.
+// Note what is NOT a reason to drop a record:
+//
+//   - isOther. It reads like "the human may answer something else", which
+//     sounds like an unsupported variant, but ask_user's own normalizer stamps
+//     isOther:true on every question it emits (ask-user-tool-normalization.ts)
+//     -- it is how the tool declares that free text is offered alongside the
+//     options, so treating it as unsupported rejects the entire feature.
+//   - no options. That is a free-text-only question, and the card has a text
+//     input for it; a question with neither options nor text would be the only
+//     thing that is unanswerable, and ask_user never asks one.
 func unsupportedQuestionReason(rec ws.QuestionRecord) string {
 	if len(rec.Questions) == 0 {
 		return "record carries no questions"
@@ -85,10 +89,6 @@ func unsupportedQuestionReason(rec ws.QuestionRecord) string {
 			return "secret question"
 		case len(q.SecretStore) > 0:
 			return "secret-store question"
-		case len(q.Options) == 0:
-			// Free text only: nothing to render as buttons, and this version
-			// offers no text input.
-			return "free-text-only question"
 		}
 	}
 	return ""
@@ -131,6 +131,7 @@ func questionPrompt(rec ws.QuestionRecord) *agentruntime.QuestionPrompt {
 			Question:    q.Question,
 			Options:     opts,
 			MultiSelect: q.MultiSelect,
+			IsOther:     q.IsOther,
 		})
 	}
 	return &agentruntime.QuestionPrompt{
@@ -151,12 +152,17 @@ func (s *Server) relayQuestionRequested(rec ws.QuestionRecord) {
 		return
 	}
 	s.qroutes.put(rec.ID, rec.SessionKey)
-	s.hub.PublishTo(rec.SessionKey, agentruntime.Event{
+	// No open stream means no browser is watching this session: the question
+	// reaches the Portal only through reload recovery. Say so -- a silently
+	// dropped push is what made issue #167 hard to see.
+	if !s.hub.PublishTo(rec.SessionKey, agentruntime.Event{
 		Type:      agentruntime.EventQuestionPending,
 		SessionID: rec.SessionKey,
 		CallID:    rec.ID,
 		Question:  questionPrompt(rec),
-	})
+	}) {
+		s.logf("question %s: no open stream for session %s; push dropped", rec.ID, rec.SessionKey)
+	}
 }
 
 // relayQuestionResolved settles a question card. The broadcast carries no
@@ -169,12 +175,14 @@ func (s *Server) relayQuestionResolved(res ws.QuestionResolved) {
 		s.logf("question %s: resolved (%s) with no known session; not forwarded", res.ID, res.Status)
 		return
 	}
-	s.hub.PublishTo(sessionKey, agentruntime.Event{
+	if !s.hub.PublishTo(sessionKey, agentruntime.Event{
 		Type:      agentruntime.EventQuestionResolved,
 		SessionID: sessionKey,
 		CallID:    res.ID,
 		Message:   res.Status, // answered | cancelled | expired
-	})
+	}) {
+		s.logf("question %s: no open stream for session %s; resolution not delivered", res.ID, sessionKey)
+	}
 }
 
 // questionEntry is one pending question served to the Portal for reload
@@ -186,16 +194,43 @@ type questionEntry struct {
 	TimeoutSeconds int                         `json:"timeoutSeconds,omitempty"`
 }
 
-// handleQuestion serves POST /api/sessions/{key}/question -- the human's answer
-// (or dismissal) for a pending question on this session.
+// handleQuestion serves POST /api/v1/sessions/{key}/questions/answer -- the
+// human's answer for a pending question on this session.
 func (s *Server) handleQuestion(w http.ResponseWriter, r *http.Request) {
+	s.resolveQuestion(w, r, "/questions/answer", false)
+}
+
+// handleQuestionCancel serves POST /api/v1/sessions/{key}/questions/cancel --
+// dismissing a pending question so the agent continues its turn instead of
+// waiting out its own (long) timeout.
+//
+// Answer and cancel are two routes rather than one route with a flag, because
+// the body can then carry exactly the fields its route needs: bodies are
+// decoded strictly, so a cancel that arrived with `answers` is a 400 instead of
+// being silently ignored, and `id` keeps its single meaning of "the question
+// record this acts on" instead of doubling as a mode selector.
+func (s *Server) handleQuestionCancel(w http.ResponseWriter, r *http.Request) {
+	s.resolveQuestion(w, r, "/questions/cancel", true)
+}
+
+// resolveQuestion is the shared body of the two routes above: their validation
+// is identical -- the id must name a question record that is still pending on
+// this very session -- and only the gateway RPC differs.
+//
+// On ids: the body's `id` is the QUESTION RECORD id, the one the pending list
+// hands out and that the gateway's question.get / question.resolve /
+// question.cancel are keyed on. It is NOT the per-question `questionId` inside
+// that record, which is only ever the key of an entry in `answers`. The two are
+// easy to confuse, and sending the inner one is a 404 for a question that is
+// plainly on screen.
+func (s *Server) resolveQuestion(w http.ResponseWriter, r *http.Request, suffix string, cancel bool) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "POST required"})
 		return
 	}
 	user := s.userOf(r)
-	sessionKey := canonicalSessionKey(subresourceKey(r.URL.Path, "/question"))
-	if sessionKey == "" || sessionKey == "agent:main:" {
+	sessionKey := canonicalSessionKey(subresourceKey(r.URL.Path, suffix))
+	if !hasSessionKey(sessionKey) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing session key"})
 		return
 	}
@@ -203,34 +238,52 @@ func (s *Server) handleQuestion(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "question channel unavailable"})
 		return
 	}
-	var body struct {
-		ID      string              `json:"id"`
-		Answers map[string][]string `json:"answers"`
-		Cancel  bool                `json:"cancel"`
+	// The two routes decode different bodies, and that is the point rather than
+	// duplication: one struct shared by both would give the cancel route the
+	// answer route's `answers` field, and strict decoding would then accept a
+	// cancel that carried answers -- settling a question the caller meant to
+	// answer. A field a route does not act on is a field it must not accept.
+	var id string
+	var answers map[string][]string
+	if cancel {
+		var body struct {
+			ID string `json:"id"`
+		}
+		if !decodeJSONBody(w, r, &body) {
+			return
+		}
+		id = body.ID
+	} else {
+		var body struct {
+			ID      string              `json:"id"`
+			Answers map[string][]string `json:"answers"`
+		}
+		if !decodeJSONBody(w, r, &body) {
+			return
+		}
+		id = body.ID
+		answers = body.Answers
 	}
-	if !decodeJSONBody(w, r, &body) {
-		return
-	}
-	if body.ID == "" {
+	if id == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "id required"})
 		return
 	}
-	if body.Cancel == (len(body.Answers) > 0) {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "send either answers or cancel"})
+	if !cancel && len(answers) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "answers required"})
 		return
 	}
 	ctx := r.Context()
 	// Bind the id to this session before acting on it. A stale card (or any
 	// other client holding an id) must not answer a question belonging to a
 	// different session, and only a question the gateway still considers open
-	// may be answered.
-	rec, err := s.gatewayConns.GetQuestion(ctx, user, body.ID)
+	// may be acted on.
+	rec, err := s.gatewayConns.GetQuestion(ctx, user, id)
 	switch {
 	case errors.Is(err, errNoQuestionChannel):
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "question channel unavailable"})
 		return
 	case err != nil:
-		s.writeQuestionGatewayError(w, user, "question "+body.ID, err)
+		s.writeGatewayError(w, user, "question "+id, err, questionErrorStatus)
 		return
 	}
 	if canonicalSessionKey(rec.SessionKey) != sessionKey {
@@ -239,51 +292,56 @@ func (s *Server) handleQuestion(w http.ResponseWriter, r *http.Request) {
 	}
 	if rec.Status != "pending" || questionExpired(*rec) {
 		// The gateway may have expired it between the card being painted and the
-		// click; the Portal re-syncs the card from this status.
+		// click; the Portal re-syncs the card from this status. The same check is
+		// what refuses to cancel a question another tab already answered -- cancel
+		// acts on a pending record only, never on a settled one.
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "question is no longer pending"})
 		return
 	}
-	if body.Cancel {
-		err = s.gatewayConns.CancelQuestion(ctx, user, body.ID)
+	if cancel {
+		err = s.gatewayConns.CancelQuestion(ctx, user, id)
 	} else {
-		err = s.gatewayConns.ResolveQuestion(ctx, user, body.ID, body.Answers)
+		err = s.gatewayConns.ResolveQuestion(ctx, user, id, answers)
 	}
 	if err != nil {
-		s.writeQuestionGatewayError(w, user, "question "+body.ID, err)
+		s.writeGatewayError(w, user, "question "+id, err, questionErrorStatus)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"questionId": body.ID, "cancelled": body.Cancel})
+	writeJSON(w, http.StatusOK, map[string]any{"questionId": id, "cancelled": cancel})
 }
 
-// handlePendingQuestion serves GET /api/sessions/{key}/question/pending --
-// used to restore a question card after a Portal reload mid-question. It
-// answers 404 when the session has no open question, which is also what a
-// session with no live channel reports: an open question only ever exists
-// alongside the live turn that is parked on it.
+// handlePendingQuestion serves GET /api/v1/sessions/{key}/questions -- the
+// session's open questions, used to restore its cards after a Portal reload
+// mid-question. It is a collection read, so an empty one is 200 with an empty
+// list rather than a 404: that is also what a session with no live channel
+// reports, and it keeps "nothing is open" distinguishable from the 502 below,
+// which means the gateway could not be asked at all.
 func (s *Server) handlePendingQuestion(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "GET required"})
 		return
 	}
 	user := s.userOf(r)
-	sessionKey := canonicalSessionKey(subresourceKey(r.URL.Path, "/question/pending"))
-	if sessionKey == "" || sessionKey == "agent:main:" {
+	sessionKey := canonicalSessionKey(subresourceKey(r.URL.Path, "/questions"))
+	if !hasSessionKey(sessionKey) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing session key"})
 		return
 	}
-	noPending := func() {
-		writeJSON(w, http.StatusNotFound, map[string]any{"error": "no pending question"})
+	empty := func() {
+		writeJSON(w, http.StatusOK, map[string]any{"questions": []questionEntry{}})
 	}
 	if s.gatewayConns == nil {
-		noPending()
+		empty()
 		return
 	}
 	list, err := s.gatewayConns.ListQuestions(r.Context(), user)
 	switch {
 	case errors.Is(err, errNoQuestionChannel):
-		noPending()
+		empty()
 		return
 	case err != nil:
+		// "Could not ask" is not "nothing is open". A parked turn would otherwise
+		// look idle, with no card and no way to send another message.
 		s.logf("pending question %s/%s: %v", user, sessionKey, err)
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 		return
@@ -306,23 +364,7 @@ func (s *Server) handlePendingQuestion(w http.ResponseWriter, r *http.Request) {
 			TimeoutSeconds: remainingSeconds(rec.ExpiresAtMs),
 		})
 	}
-	if len(out) == 0 {
-		noPending()
-		return
-	}
 	writeJSON(w, http.StatusOK, map[string]any{"questions": out})
-}
-
-// writeQuestionGatewayError maps a gateway failure onto the Portal status. The
-// structured reason is what distinguishes a question that expired between paint
-// and click (409) from an answer the gateway rejected (400) or a transport
-// failure (502).
-func (s *Server) writeQuestionGatewayError(w http.ResponseWriter, user, what string, err error) {
-	status := questionErrorStatus(ws.ReasonOf(err))
-	if status == http.StatusBadGateway {
-		s.logf("%s %s: %v", what, user, err)
-	}
-	writeJSON(w, status, map[string]any{"error": err.Error()})
 }
 
 // questionErrorStatus maps a gateway question error reason onto the Portal
@@ -375,7 +417,9 @@ func (m *gatewayConns) ListQuestions(ctx context.Context, user string) ([]ws.Que
 }
 
 // ResolveQuestion answers a pending question on the user's gateway connection.
-// answers maps each question id to the selected option labels.
+// answers maps each question id to the human's answer: the selected option
+// labels, or their own text for a question that offers free input. The text is
+// relayed as-is -- the platform does not know the gateway's answer semantics.
 func (m *gatewayConns) ResolveQuestion(ctx context.Context, user, id string, answers map[string][]string) error {
 	gw, ok := m.liveConn(user)
 	if !ok {

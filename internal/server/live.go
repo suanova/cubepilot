@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -24,6 +25,32 @@ type liveTurn struct {
 
 	runMu sync.Mutex
 	runID string // runId of the turn's run; set from the send ACK, filters events
+
+	// id identifies this turn object. allow-turn captures it before the gateway
+	// call and arms only the same object afterwards, so a turn that ends while
+	// the decision is in flight cannot arm its successor.
+	id uint64
+
+	// autoApprove marks the turn as approved for the whole turn ("allow-turn"):
+	// approvals raised later in this turn are resolved without asking. It is
+	// guarded by the owning gatewayConns.liveMu, NOT by runMu, because it is
+	// read and written on the approval path while the turn runs. The mark lives
+	// on the turn object so it dies with the turn: releaseLive deletes the
+	// object, and the next turn's object starts unmarked.
+	autoApprove bool
+
+	// ctx is canceled by releaseLive before it waits for automatic decisions.
+	// An automatic decision uses it for its gateway calls, so one that has not
+	// reached the gateway is abandoned rather than dispatched after the turn.
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	// autoInFlight counts automatic decisions currently writing to the gateway.
+	// releaseLive cancels ctx and waits for these to reach zero before it removes
+	// the turn, so no automatic approval can land after the turn has ended.
+	autoInFlight int
+	closing      bool
+	autoCond     *sync.Cond
 
 	done chan struct{}
 	once sync.Once
@@ -90,6 +117,85 @@ func (t *liveTurn) outcome() (agentruntime.TurnOutcome, error) {
 // already resolved and returns immediately.
 const wsRunTail = 500 * time.Millisecond
 
+// TurnID captures the identity of the user's current live turn. allow-turn
+// reads it before the gateway decision and passes it back to ArmTurn, so a
+// turn that ends while the decision is in flight cannot arm its successor.
+func (m *gatewayConns) TurnID(user, sessionKey string) (uint64, bool) {
+	m.liveMu.Lock()
+	defer m.liveMu.Unlock()
+	t := m.live[sessionKey]
+	if t == nil || t.user != user || t.closing {
+		return 0, false
+	}
+	return t.id, true
+}
+
+// ArmTurn marks the captured live turn as approved for the whole turn. It
+// reports false when that turn no longer exists, which is what bounds the
+// approval to one turn: the mark is a field of that turn object and cannot
+// outlive it.
+func (m *gatewayConns) ArmTurn(user, sessionKey string, turnID uint64) bool {
+	m.liveMu.Lock()
+	defer m.liveMu.Unlock()
+	t := m.live[sessionKey]
+	if t == nil || t.user != user || t.closing || t.id != turnID {
+		return false
+	}
+	t.autoApprove = true
+	return true
+}
+
+// ArmedTurnID reports which live turn carries the mark. A fresh read each time:
+// a turn that has ended has no object in the map, so its mark is gone with it.
+func (m *gatewayConns) ArmedTurnID(user, sessionKey string) (uint64, bool) {
+	m.liveMu.Lock()
+	defer m.liveMu.Unlock()
+	t := m.live[sessionKey]
+	if t == nil || t.user != user || !t.autoApprove || t.closing {
+		return 0, false
+	}
+	return t.id, true
+}
+
+// TurnArmed reports whether the user's current live turn is approved for the
+// whole turn.
+func (m *gatewayConns) TurnArmed(user, sessionKey string) bool {
+	_, ok := m.ArmedTurnID(user, sessionKey)
+	return ok
+}
+
+// BeginAutoApproval reserves an automatic approval against the named live turn
+// and returns its context. releaseLive cancels that context before it waits for
+// every reservation to end, so a caller that has not dispatched its gateway
+// write yet gives up instead of writing after the turn ended.
+func (m *gatewayConns) BeginAutoApproval(user, sessionKey string, turnID uint64) (context.Context, bool) {
+	m.liveMu.Lock()
+	defer m.liveMu.Unlock()
+	t := m.live[sessionKey]
+	if t == nil || t.user != user || !t.autoApprove || t.closing || t.id != turnID {
+		return nil, false
+	}
+	t.autoInFlight++
+	return t.ctx, true
+}
+
+// EndAutoApproval ends one automatic-approval reservation. releaseLive may be
+// waiting on autoCond; the last reservation wakes it.
+func (m *gatewayConns) EndAutoApproval(user, sessionKey string, turnID uint64) {
+	m.liveMu.Lock()
+	defer m.liveMu.Unlock()
+	t := m.live[sessionKey]
+	if t == nil || t.id != turnID {
+		return
+	}
+	if t.autoInFlight > 0 {
+		t.autoInFlight--
+	}
+	if t.closing && t.autoInFlight == 0 {
+		t.autoCond.Broadcast()
+	}
+}
+
 // LiveRunID returns the run id of the user's active live turn on this session.
 // The browser never learns the run id; the server does, and passing it scopes an
 // abort so it cannot kill a run promoted after this one settles.
@@ -112,12 +218,16 @@ func (m *gatewayConns) LiveRunID(user, sessionKey string) (string, bool) {
 
 // registerLive registers the live turn for a session so connection events route
 // to it. The turn stays registered until releaseLive.
-func (m *gatewayConns) registerLive(user, sessionKey string, sink func(agentruntime.Event) error) *liveTurn {
+func (m *gatewayConns) registerLive(ctx context.Context, user, sessionKey string, sink func(agentruntime.Event) error) *liveTurn {
 	t := &liveTurn{user: user, sink: sink, proj: newLiveProjector(), done: make(chan struct{})}
+	t.ctx, t.cancel = context.WithCancel(ctx)
 	m.liveMu.Lock()
 	if m.live == nil {
 		m.live = map[string]*liveTurn{}
 	}
+	m.nextTurnID++
+	t.id = m.nextTurnID
+	t.autoCond = sync.NewCond(&m.liveMu)
 	m.live[sessionKey] = t
 	m.liveMu.Unlock()
 	return t
@@ -128,9 +238,20 @@ func (m *gatewayConns) registerLive(user, sessionKey string, sink func(agentrunt
 func (m *gatewayConns) releaseLive(user, sessionKey string, gw gatewayClient) {
 	m.liveMu.Lock()
 	if cur, ok := m.live[sessionKey]; ok && cur.user == user {
+		cur.closing = true
+		// Cancel first: an automatic decision still reading its target gives up
+		// instead of dispatching after the turn. Then wait for decisions already
+		// inside the gateway write, so none can land after releaseLive returns.
+		cur.cancel()
+		for cur.autoInFlight > 0 {
+			cur.autoCond.Wait()
+		}
 		delete(m.live, sessionKey)
 	}
 	m.liveMu.Unlock()
+	// The turn object is gone, and with it any turn-scoped approval mark: the
+	// next turn registers a new object that starts unmarked. There is no separate
+	// disarm step to miss.
 	// Best-effort unsubscribe on a short deadline: the conn may already be gone,
 	// and Call blocks until the pump exits if it is.
 	uctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -186,7 +307,7 @@ func (m *gatewayConns) RunLiveTurn(ctx context.Context, user, sessionKey, messag
 			return agentruntime.TurnOutcome{}, err
 		}
 	}
-	t := m.registerLive(user, sessionKey, sink)
+	t := m.registerLive(ctx, user, sessionKey, sink)
 	defer m.releaseLive(user, sessionKey, gw)
 
 	// Pre-generate the idempotency key and install it as the expected run BEFORE
@@ -238,6 +359,79 @@ func (m *gatewayConns) RunLiveTurn(ctx context.Context, user, sessionKey, messag
 			return agentruntime.TurnOutcome{}, ctx.Err()
 		}
 		return t.outcome()
+	case <-ctx.Done():
+		return agentruntime.TurnOutcome{}, ctx.Err()
+	}
+}
+
+// attachCap bounds how long a re-attached stream may live. A parked run always
+// ends by itself (the gateway expires the question and the run continues to a
+// terminal frame), so this only catches a run that never terminates -- a gateway
+// restarting under it, say. Without a cap the observer would outlive every reason
+// to keep observing.
+const attachCap = time.Hour
+
+// errAttachSetup reports that the attach never reached the point of observing the
+// run: the subscription did not open, the caller's revalidation failed, or the
+// run outlived the cap. None of those is evidence about how the run ended -- it
+// may still be parked on the very decision the browser has a card for. The
+// caller must not turn one into the turn's terminal: the browser settles the
+// card on a terminal it believes, and settling it closes the only control that
+// can unblock that run.
+var errAttachSetup = errors.New("the attach did not observe the run")
+
+// AttachLiveTurn subscribes the session's live message stream and registers a
+// live turn for it WITHOUT sending a message (issue #167): the caller observes a
+// run that is already in flight and parked on a human decision, so the browser
+// answering a question or approval restored after a reload sees the
+// continuation, even though the request that started the turn is long gone.
+//
+// runID is the run the parked decision belongs to (a gateway question carries
+// it); it seeds the run filter so an unrelated run of the same session cannot
+// leak into this stream. An empty runID -- a write approval carries no run
+// id -- accepts any run of the session.
+//
+// Unlike RunLiveTurn there is no agent.wait backstop: the run was not started
+// here, and its terminal chat frame is the authoritative end, which the gateway
+// broadcasts to every session subscriber including one that joined late.
+//
+// revalidate, when non-nil, runs once the subscription is in place and before
+// anything is observed: it is the caller's chance to re-check the state it
+// gated the attach on, because that state can change while the subscription is
+// being established. A non-nil result ends the attach there -- the caller is
+// reporting that the events this stream was opened for have already been
+// broadcast, which no late subscription can undo.
+//
+// Every failure before the run's own terminal is returned wrapped in
+// errAttachSetup, so the caller can tell an outcome it observed from one it
+// merely failed to reach.
+//
+// It reports the same TurnOutcome RunLiveTurn does, so an observing caller
+// terminal-writes through liveTurnDone and cannot report a run another tab
+// stopped as a plain completion.
+func (m *gatewayConns) AttachLiveTurn(ctx context.Context, user, sessionKey, runID string, sink func(agentruntime.Event) error, revalidate func() error) (agentruntime.TurnOutcome, error) {
+	gw, err := m.conn(ctx, user)
+	if err != nil {
+		return agentruntime.TurnOutcome{}, fmt.Errorf("%w: connect: %w", errAttachSetup, err)
+	}
+	t := m.registerLive(ctx, user, sessionKey, sink)
+	defer m.releaseLive(user, sessionKey, gw)
+	t.setRunID(runID)
+	if err := gw.SubscribeSessionMessages(ctx, sessionKey); err != nil {
+		m.sayf("attach %s: %s: subscribe: %v", user, sessionKey, err)
+		return agentruntime.TurnOutcome{}, fmt.Errorf("%w: subscribe: %w", errAttachSetup, err)
+	}
+	if revalidate != nil {
+		if err := revalidate(); err != nil {
+			return agentruntime.TurnOutcome{}, fmt.Errorf("%w: %w", errAttachSetup, err)
+		}
+	}
+	select {
+	case <-t.done:
+		return t.outcome()
+	case <-time.After(attachCap):
+		m.sayf("attach %s: %s: no terminal event within %s", user, sessionKey, attachCap)
+		return agentruntime.TurnOutcome{}, fmt.Errorf("%w: the parked run did not finish within %s", errAttachSetup, attachCap)
 	case <-ctx.Done():
 		return agentruntime.TurnOutcome{}, ctx.Err()
 	}

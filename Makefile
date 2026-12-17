@@ -140,6 +140,8 @@ lint:
 	$(HELM) template $(HELM_RELEASE) $(CHART_DIR) -n $(NAMESPACE) > /dev/null
 
 ## Install/upgrade the release (secrets must exist; see scripts/setup.sh).
+## Turns the bundled portal on (the chart ships it off): the dev flow wants a
+## UI.
 ## The chart's crds/ dir is applied first: Helm installs it on a first install
 ## only, and `helm upgrade` never applies it, so upgrading an existing release
 ## would otherwise run the new binaries against the old schema -- the API
@@ -148,11 +150,16 @@ lint:
 deploy:
 	@[ -d $(CHART_DIR)/crds ] || { echo "error: chart CRDs dir not found: $(CHART_DIR)/crds" >&2; exit 1; }
 	$(KUBECTL) apply -f $(CHART_DIR)/crds
-	$(HELM) upgrade --install $(HELM_RELEASE) $(CHART_DIR) -n $(NAMESPACE)
+	$(HELM) upgrade --install $(HELM_RELEASE) $(CHART_DIR) -n $(NAMESPACE) \
+	  --set web.enabled=true
 
-## Remove the release.
+## Revoke the per-user identity and remove the release, in that order: deleting
+## the instances is what revokes (their finalizer waits for the owner's identity
+## to go), so this needs the operator running. It also takes their Pods and
+## workspace PVCs with them.
 undeploy:
-	$(HELM) uninstall $(HELM_RELEASE) -n $(NAMESPACE)
+	$(KUBECTL) -n $(NAMESPACE) delete agentinstance --all --wait=true --ignore-not-found
+	$(HELM) uninstall $(HELM_RELEASE) -n $(NAMESPACE) --ignore-not-found
 
 ## Remove build artifacts.
 clean:

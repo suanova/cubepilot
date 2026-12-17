@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"sort"
 	"strings"
 	"testing"
 
@@ -138,9 +139,8 @@ func reconcileInstance(r *AgentInstanceReconciler, t *testing.T) {
 	}
 }
 
-// provisionInstance reconciles twice: the first pass only adds the
-// AgentInstance finalizer (early return), the second actually provisions.
-
+// provisionInstance reconciles twice: the first pass adds the finalizer and
+// returns, the second provisions.
 func provisionInstance(r *AgentInstanceReconciler, t *testing.T) {
 	t.Helper()
 	reconcileInstance(r, t)
@@ -225,6 +225,40 @@ func TestAgentInstanceReconcileProvisions(t *testing.T) {
 	}
 	if inst2.ResourceVersion != rvBefore {
 		t.Errorf("status rewritten on no-change reconcile (resourceVersion %s -> %s)", rvBefore, inst2.ResourceVersion)
+	}
+}
+
+// TestAgentInstanceReconcilePodUsesAgentLogLevel pins the source of the level
+// the Pod carries: it must be the operator's AgentLogLevel, never its own
+// LogLevel. The supervisor's client-go calls read Secrets, so wiring the wrong
+// field would silently widen the credential surface with no test to catch it.
+func TestAgentInstanceReconcilePodUsesAgentLogLevel(t *testing.T) {
+	r, cl := newTestReconciler(t, testTemplate(), testInstance())
+	r.Cfg.LogLevel = 3
+	r.Cfg.AgentLogLevel = 7
+	provisionInstance(r, t)
+
+	var pod corev1.Pod
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: testPodName}, &pod); err != nil {
+		t.Fatalf("pod not created: %v", err)
+	}
+	for _, c := range pod.Spec.Containers {
+		found := false
+		for _, env := range c.Env {
+			if env.Name != "CUBEPILOT_LOG_LEVEL" {
+				continue
+			}
+			found = true
+			if env.Value != "7" {
+				t.Errorf("container %s: CUBEPILOT_LOG_LEVEL = %q, want %q (AgentLogLevel, not LogLevel)", c.Name, env.Value, "7")
+			}
+		}
+		// Without this the test passes when the variable is absent entirely:
+		// the inner loop simply never matches, and the supervisor would fall
+		// back to its own default of 0.
+		if !found {
+			t.Errorf("container %s: CUBEPILOT_LOG_LEVEL is missing", c.Name)
+		}
 	}
 }
 
@@ -507,96 +541,158 @@ func TestAgentInstanceReconcileSelfHeals(t *testing.T) {
 	}
 }
 
-// TestAgentInstanceReconcileRemovesDataPVCOnDelete verifies the finalizer
-// drops the data PVC (and the pod/service) when the instance is deleted
-// (design §3.2 data-directory GC / reclaim).
-func TestAgentInstanceReconcileRemovesDataPVCOnDelete(t *testing.T) {
-	now := metav1.Now()
+// seededIdentityObjects is userIdentityObjects without the kubeconfig Secret: the
+// shared test client already seeds that one for the test user.
+func seededIdentityObjects(namespace, user string) []client.Object {
+	var out []client.Object
+	for _, obj := range userIdentityObjects(namespace, user) {
+		if obj.GetName() != k8s.UserKubeconfigSecretFor(user) {
+			out = append(out, obj)
+		}
+	}
+	return out
+}
+
+// TestAgentInstanceFinalizeRevokesTheLastIdentity is what makes the teardown's
+// first command the revocation: deleting the user's last instance does not
+// return until the identity behind it is gone, so the release can be removed
+// next without leaving a credential nothing would revoke.
+func TestAgentInstanceFinalizeRevokesTheLastIdentity(t *testing.T) {
+	ctx := context.Background()
 	inst := testInstance()
-	inst.DeletionTimestamp = &now
 	inst.Finalizers = []string{finalizerName}
+	objs := []client.Object{testTemplate(), inst}
+	objs = append(objs, seededIdentityObjects(testNamespace, inst.Spec.Owner)...)
+	r, cl := newTestReconciler(t, objs...)
 
-	spec := agentSpec()
-	pvc := spec.DataPVCFor(testPVCName, testInstanceName, "1Gi")
-	pod := spec.PodFor(testPodName, testInstanceName, testPVCName, testPodName)
-	svc := spec.ServiceFor(testPodName, testInstanceName, testPodName)
-	ownByTestInstance(t, testScheme(t), pvc, pod, svc)
-
-	r, cl := newTestReconciler(t, inst, pvc, pod, svc)
+	if err := cl.Delete(ctx, inst); err != nil {
+		t.Fatalf("delete instance: %v", err)
+	}
 	reconcileInstance(r, t)
 
-	var gotPVC corev1.PersistentVolumeClaim
-	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: testPVCName}, &gotPVC); !apierrors.IsNotFound(err) {
-		t.Errorf("data pvc not reclaimed (err=%v)", err)
+	if err := cl.Get(ctx, types.NamespacedName{Name: testInstanceName}, &v1alpha1.AgentInstance{}); !apierrors.IsNotFound(err) {
+		t.Errorf("instance not released by its finalizer (err=%v)", err)
 	}
-	var gotPod corev1.Pod
-	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: testPodName}, &gotPod); !apierrors.IsNotFound(err) {
-		t.Errorf("agent pod not removed (err=%v)", err)
-	}
-	var gotSvc corev1.Service
-	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: testPodName}, &gotSvc); !apierrors.IsNotFound(err) {
-		t.Errorf("agent service not removed (err=%v)", err)
-	}
-
-	// Once the last finalizer is removed the object is deleted (the API server
-	// reclaims it); the fake client emulates this.
-	var gotInst v1alpha1.AgentInstance
-	if err := cl.Get(context.Background(), types.NamespacedName{Name: testInstanceName}, &gotInst); !apierrors.IsNotFound(err) {
-		t.Errorf("instance not reclaimed after finalize (err=%v)", err)
+	for _, obj := range userIdentityObjects(testNamespace, "zhang.wei") {
+		if err := cl.Get(ctx, client.ObjectKeyFromObject(obj), obj); !apierrors.IsNotFound(err) {
+			t.Errorf("%T %s outlived the last instance (err=%v)", obj, obj.GetName(), err)
+		}
 	}
 }
 
-// TestAgentInstanceFinalizeTouchesOnlyItsOwnObjects verifies the finalizer's
-// ownership rule: the generated names come from metadata.name, which the
-// writer of the AgentInstance picks, so a name-identical object that is not
-// this instance's must be left alone -- and must not fail the delete either
-// (an erroring finalizer would pin the instance in deletion forever). The
-// instance's own objects are still reclaimed.
-func TestAgentInstanceFinalizeTouchesOnlyItsOwnObjects(t *testing.T) {
+// TestAgentInstanceFinalizeKeepsTheIdentityAnotherInstanceUses: one of a user's
+// two instances going must not revoke what the other one runs as.
+func TestAgentInstanceFinalizeKeepsTheIdentityAnotherInstanceLives(t *testing.T) {
+	ctx := context.Background()
+	inst := testInstance()
+	inst.Finalizers = []string{finalizerName}
+	second := testInstance()
+	second.Name = "zhang-wei-second"
+	second.UID = types.UID("11111111-1111-1111-1111-111111111111")
+	second.Namespace = testNamespace
+	objs := []client.Object{testTemplate(), inst, second}
+	objs = append(objs, seededIdentityObjects(testNamespace, inst.Spec.Owner)...)
+	r, cl := newTestReconciler(t, objs...)
+
+	if err := cl.Delete(ctx, inst); err != nil {
+		t.Fatalf("delete instance: %v", err)
+	}
+	reconcileInstance(r, t)
+
+	for _, obj := range userIdentityObjects(testNamespace, "zhang.wei") {
+		if err := cl.Get(ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
+			t.Errorf("%T %s was revoked while another instance still uses it: %v", obj, obj.GetName(), err)
+		}
+	}
+}
+
+// TestAgentInstanceFinalizeToleratesAMissingIdentity: a finalizer that fails on
+// nothing-to-delete would pin the instance (and its namespace) forever.
+func TestAgentInstanceFinalizeToleratesAMissingIdentity(t *testing.T) {
+	ctx := context.Background()
+	inst := testInstance()
+	inst.Finalizers = []string{finalizerName}
+	r, cl := newTestReconciler(t, testTemplate(), inst)
+
+	if err := cl.Delete(ctx, inst); err != nil {
+		t.Fatalf("delete instance: %v", err)
+	}
+	reconcileInstance(r, t)
+
+	if err := cl.Get(ctx, types.NamespacedName{Name: testInstanceName}, &v1alpha1.AgentInstance{}); !apierrors.IsNotFound(err) {
+		t.Errorf("instance not released when there was no identity to revoke (err=%v)", err)
+	}
+}
+
+// TestAgentInstanceOwnsItsGeneratedObjects pins the two guarantees the teardown
+// rests on: the Pod, PVC and Service carry the controller owner reference the
+// collector follows, and the instance carries the finalizer that holds the
+// deletion until its owner's identity is revoked.
+func TestAgentInstanceOwnsItsGeneratedObjects(t *testing.T) {
+	ctx := context.Background()
+	r, cl := newTestReconciler(t, testTemplate(), testInstance())
+	provisionInstance(r, t)
+
+	var live v1alpha1.AgentInstance
+	if err := cl.Get(ctx, types.NamespacedName{Name: testInstanceName}, &live); err != nil {
+		t.Fatalf("instance: %v", err)
+	}
+	if !controllerutil.ContainsFinalizer(&live, finalizerName) {
+		t.Errorf("instance finalizers = %v, want %s: without it a delete returns before the identity is revoked", live.Finalizers, finalizerName)
+	}
+
 	for _, tc := range []struct {
-		name  string
-		owned bool
+		kind string
+		name string
+		new  func() client.Object
 	}{
-		{"leaves foreign objects alone", false},
-		{"reclaims its own objects", true},
+		{"data pvc", testPVCName, func() client.Object { return &corev1.PersistentVolumeClaim{} }},
+		{"agent pod", testPodName, func() client.Object { return &corev1.Pod{} }},
+		{"gateway service", testPodName, func() client.Object { return &corev1.Service{} }},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			now := metav1.Now()
-			inst := testInstance()
-			inst.DeletionTimestamp = &now
-			inst.Finalizers = []string{finalizerName}
+		obj := tc.new()
+		if err := cl.Get(ctx, types.NamespacedName{Namespace: testNamespace, Name: tc.name}, obj); err != nil {
+			t.Fatalf("%s not created: %v", tc.kind, err)
+		}
+		ref := metav1.GetControllerOf(obj)
+		if ref == nil {
+			t.Errorf("%s %s has no controller owner reference: nothing would reclaim it when the instance is deleted", tc.kind, tc.name)
+			continue
+		}
+		if ref.UID != live.UID {
+			t.Errorf("%s %s owner uid = %q, want the instance's %q", tc.kind, tc.name, ref.UID, live.UID)
+		}
+		if ref.BlockOwnerDeletion != nil && *ref.BlockOwnerDeletion {
+			t.Errorf("%s %s sets blockOwnerDeletion: deleting the instance would wait on this object", tc.kind, tc.name)
+		}
+	}
+}
 
-			spec := agentSpec()
-			pvc := spec.DataPVCFor(testPVCName, testInstanceName, "1Gi")
-			pod := spec.PodFor(testPodName, testInstanceName, testPVCName, testPodName)
-			svc := spec.ServiceFor(testPodName, testInstanceName, testPodName)
-			if tc.owned {
-				ownByTestInstance(t, testScheme(t), pvc, pod, svc)
-			}
+// TestAgentInstanceTerminatingIsNotProvisioned verifies a terminating instance
+// is left alone. The finalizer below belongs to the test: the API server
+// rejects a deleting object with none.
+func TestAgentInstanceTerminatingIsNotProvisioned(t *testing.T) {
+	ctx := context.Background()
+	now := metav1.Now()
+	inst := testInstance()
+	inst.DeletionTimestamp = &now
+	inst.Finalizers = []string{"test/dummy"}
 
-			r, cl := newTestReconciler(t, inst, pvc, pod, svc)
-			reconcileInstance(r, t)
+	r, cl := newTestReconciler(t, testTemplate(), inst)
+	reconcileInstance(r, t)
 
-			for _, obj := range []struct {
-				name string
-				obj  client.Object
-			}{
-				{testPVCName, &corev1.PersistentVolumeClaim{}},
-				{testPodName, &corev1.Pod{}},
-				{testPodName, &corev1.Service{}},
-			} {
-				err := cl.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: obj.name}, obj.obj)
-				if missing := apierrors.IsNotFound(err); missing != tc.owned {
-					t.Errorf("%T %s: missing = %v, want %v (err=%v)", obj.obj, obj.name, missing, tc.owned, err)
-				}
-			}
-
-			// Released either way: a foreign object is not ours to delete, and
-			// skipping it is not a reason to block the instance's deletion.
-			if err := cl.Get(context.Background(), types.NamespacedName{Name: testInstanceName}, &v1alpha1.AgentInstance{}); !apierrors.IsNotFound(err) {
-				t.Errorf("instance not reclaimed after finalize (err=%v)", err)
-			}
-		})
+	for _, tc := range []struct {
+		kind string
+		name string
+		obj  client.Object
+	}{
+		{"data pvc", testPVCName, &corev1.PersistentVolumeClaim{}},
+		{"agent pod", testPodName, &corev1.Pod{}},
+		{"gateway service", testPodName, &corev1.Service{}},
+	} {
+		if err := cl.Get(ctx, types.NamespacedName{Namespace: testNamespace, Name: tc.name}, tc.obj); !apierrors.IsNotFound(err) {
+			t.Errorf("%s created for a terminating instance (err=%v)", tc.kind, err)
+		}
 	}
 }
 
@@ -927,36 +1023,6 @@ func TestSecurityFingerprintKubeconfigRevision(t *testing.T) {
 	}
 }
 
-// TestAgentInstanceFinalizeReclaimsGeneratedPVCOnly verifies the finalizer
-// reclaims exactly the platform-generated data-<instance> PVC and nothing else:
-// an unrelated PVC in the same namespace survives, and carrying a dataVolume in
-// the spec does not change which PVC is removed. The name is generated from the
-// instance name, so no spec value can select it.
-func TestAgentInstanceFinalizeReclaimsGeneratedPVCOnly(t *testing.T) {
-	now := metav1.Now()
-	inst := testInstance()
-	inst.DeletionTimestamp = &now
-	inst.Finalizers = []string{finalizerName}
-	inst.Spec.DataVolume = &v1alpha1.DataVolumeSpec{Size: "2Gi"}
-
-	spec := agentSpec()
-	generated := spec.DataPVCFor(testPVCName, testInstanceName, "2Gi")
-	other := spec.DataPVCFor("data-somebody-else", "somebody-else", "1Gi")
-	ownByTestInstance(t, testScheme(t), generated)
-
-	r, cl := newTestReconciler(t, inst, generated, other)
-	reconcileInstance(r, t)
-
-	var gotGenerated corev1.PersistentVolumeClaim
-	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: testPVCName}, &gotGenerated); !apierrors.IsNotFound(err) {
-		t.Errorf("generated data pvc not reclaimed (err=%v)", err)
-	}
-	var gotOther corev1.PersistentVolumeClaim
-	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: "data-somebody-else"}, &gotOther); err != nil {
-		t.Errorf("unrelated pvc was deleted or unreadable (err=%v)", err)
-	}
-}
-
 // TestAgentInstanceDataVolumeSizeReachesPVC verifies a configured
 // dataVolume.size is applied to the data PVC (the default is 1Gi).
 func TestAgentInstanceDataVolumeSizeReachesPVC(t *testing.T) {
@@ -973,6 +1039,23 @@ func TestAgentInstanceDataVolumeSizeReachesPVC(t *testing.T) {
 	}
 	if got := pvc.Spec.Resources.Requests[corev1.ResourceStorage]; got.String() != "2Gi" {
 		t.Errorf("pvc storage request = %s, want 2Gi", got.String())
+	}
+}
+
+// TestAgentInstanceDataStorageClassReachesPVC verifies the operator's
+// configured agent StorageClass is applied to the data PVC.
+func TestAgentInstanceDataStorageClassReachesPVC(t *testing.T) {
+	r, cl := newTestReconciler(t, testTemplate(), testInstance())
+	r.Cfg.AgentDataStorageClass = "ceph-rbd-ephemeral"
+	reconcileInstance(r, t)
+	reconcileInstance(r, t)
+
+	var pvc corev1.PersistentVolumeClaim
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: testNamespace, Name: testPVCName}, &pvc); err != nil {
+		t.Fatalf("data pvc not created: %v", err)
+	}
+	if pvc.Spec.StorageClassName == nil || *pvc.Spec.StorageClassName != "ceph-rbd-ephemeral" {
+		t.Errorf("pvc storageClassName = %v, want ceph-rbd-ephemeral", pvc.Spec.StorageClassName)
 	}
 }
 
@@ -1017,12 +1100,11 @@ func TestGeneratedNameBoundedAndDeterministic(t *testing.T) {
 	}
 }
 
-// TestAgentInstanceLongNameProvisionsAndReclaims runs the whole lifecycle for a
+// TestAgentInstanceLongNameProvisions runs the whole lifecycle for a
 // 253-character instance name -- the longest the API server accepts -- and
-// asserts that the create path and the finalizer agree on the bounded names:
-// the finalizer reclaims the very PVC/Service the reconcile created. If the two
-// derived the name differently, the instance would leak its data PVC.
-func TestAgentInstanceLongNameProvisionsAndReclaims(t *testing.T) {
+// asserts the platform bounds every generated name and binds each object to the
+// instance, which is what reclaims them later.
+func TestAgentInstanceLongNameProvisions(t *testing.T) {
 	ctx := context.Background()
 	longName := strings.Repeat("a", 253)
 	inst := testInstance()
@@ -1048,21 +1130,24 @@ func TestAgentInstanceLongNameProvisionsAndReclaims(t *testing.T) {
 	if len(svcName) > k8s.MaxServiceNameLen {
 		t.Fatalf("generated service name is unbounded: %d > %d", len(svcName), k8s.MaxServiceNameLen)
 	}
-	if err := cl.Get(ctx, types.NamespacedName{Namespace: testNamespace, Name: pvcName}, &corev1.PersistentVolumeClaim{}); err != nil {
+	var pvc corev1.PersistentVolumeClaim
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: testNamespace, Name: pvcName}, &pvc); err != nil {
 		t.Fatalf("data pvc not created under the bounded name %s: %v", pvcName, err)
 	}
-	if err := cl.Get(ctx, types.NamespacedName{Namespace: testNamespace, Name: svcName}, &corev1.Service{}); err != nil {
+	var svc corev1.Service
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: testNamespace, Name: svcName}, &svc); err != nil {
 		t.Fatalf("gateway service not created under the bounded name %s: %v", svcName, err)
 	}
-
-	if err := r.finalize(ctx, inst); err != nil {
-		t.Fatalf("finalize: %v", err)
-	}
-	if err := cl.Get(ctx, types.NamespacedName{Namespace: testNamespace, Name: pvcName}, &corev1.PersistentVolumeClaim{}); !apierrors.IsNotFound(err) {
-		t.Errorf("finalize did not reclaim the data pvc the reconcile created (err=%v)", err)
-	}
-	if err := cl.Get(ctx, types.NamespacedName{Namespace: testNamespace, Name: svcName}, &corev1.Service{}); !apierrors.IsNotFound(err) {
-		t.Errorf("finalize did not reclaim the service the reconcile created (err=%v)", err)
+	// The bounded names are only useful if the objects carry them *and* are the
+	// instance's: a name the platform truncates must still be bound to the
+	// instance, or the truncated PVC would outlive it.
+	for _, obj := range []struct {
+		kind string
+		obj  metav1.Object
+	}{{"data pvc", &pvc}, {"gateway service", &svc}} {
+		if ref := metav1.GetControllerOf(obj.obj); ref == nil || ref.UID != inst.UID {
+			t.Errorf("%s is not owned by the instance (ref=%v)", obj.kind, ref)
+		}
 	}
 }
 
@@ -1162,14 +1247,9 @@ func (ro *replacedObject) swap(ctx context.Context, c client.WithWatch, key clie
 	ro.swaps++
 }
 
-// TestDeleteRefusesAReplacedObject pins the check-then-use race shared by the
-// three paths that verify a generated object's owner and then delete it by
-// name: deleteOwned (the finalizer), the drift deletion inside ensurePod, and
-// deletePod (the failed-Pod heal). In each, the object that was checked is
-// replaced -- same name, different UID -- before the delete reaches the API
-// server. The delete is bound to the UID that was checked (see
-// deletePrecondition), so it fails with a Conflict, the replacement survives,
-// and the caller re-reads rather than destroying an object it never vetted.
+// TestDeleteRefusesAReplacedObject pins the check-then-use race in the two
+// paths that verify an object's owner and delete it by name: bound to the
+// checked UID, the delete spares a replacement and the caller re-reads.
 func TestDeleteRefusesAReplacedObject(t *testing.T) {
 	const checkedUID = types.UID("checked-object-uid")
 
@@ -1185,28 +1265,6 @@ func TestDeleteRefusesAReplacedObject(t *testing.T) {
 		// call runs the path under test.
 		call func(t *testing.T, ctx context.Context, r *AgentInstanceReconciler) error
 	}{
-		{
-			name:   "finalizer deleteOwned",
-			target: types.NamespacedName{Namespace: testNamespace, Name: testPVCName},
-			empty:  func() client.Object { return &corev1.PersistentVolumeClaim{} },
-			seed: func(t *testing.T, scheme *runtime.Scheme) []client.Object {
-				now := metav1.Now()
-				inst := testInstance()
-				inst.DeletionTimestamp = &now
-				inst.Finalizers = []string{finalizerName}
-				spec := agentSpec()
-				pvc := spec.DataPVCFor(testPVCName, testInstanceName, "1Gi")
-				pvc.UID = checkedUID
-				pod := spec.PodFor(testPodName, testInstanceName, testPVCName, testPodName)
-				svc := spec.ServiceFor(testPodName, testInstanceName, testPodName)
-				ownByTestInstance(t, scheme, pvc, pod, svc)
-				return []client.Object{inst, pvc, pod, svc}
-			},
-			call: func(t *testing.T, ctx context.Context, r *AgentInstanceReconciler) error {
-				_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: testInstanceName}})
-				return err
-			},
-		},
 		{
 			name:   "ensurePod drift deletion",
 			target: types.NamespacedName{Namespace: testNamespace, Name: testPodName},
@@ -1298,5 +1356,177 @@ func TestDeleteRefusesAReplacedObject(t *testing.T) {
 				t.Errorf("err = %v, want a Conflict from the failed precondition", err)
 			}
 		})
+	}
+}
+
+// ---- watch mapping ----
+//
+// The controller watches AgentTemplates and Secrets. Both map functions must
+// reconcile only the instances that actually depend on the object that changed:
+// the earlier "any change re-reconciles every instance" mapping re-ran N
+// reconciles for objects no instance reads (an unrelated Secret, another
+// user's kubeconfig, a template nobody references).
+
+// testInstanceNamed builds a namespaced instance. Unlike testInstance it sets
+// metadata.namespace: the map functions list by namespace (Cfg.Namespace), so a
+// namespace-less object would never be listed and the test would pass vacuously.
+func testInstanceNamed(name, template, owner string) *v1alpha1.AgentInstance {
+	return &v1alpha1.AgentInstance{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
+		Spec:       v1alpha1.AgentInstanceSpec{TemplateRef: template, Owner: owner},
+	}
+}
+
+// testTemplateWithCredential builds a template whose single provider reads the
+// credential Secret credentialName.
+func testTemplateWithCredential(name, credentialName string) *v1alpha1.AgentTemplate {
+	return &v1alpha1.AgentTemplate{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
+		Spec: v1alpha1.AgentTemplateSpec{
+			Runtime: v1alpha1.RuntimeOpenClaw,
+			Providers: []v1alpha1.TemplateProviderSpec{{
+				Name:          "nvidia-proxy",
+				Endpoint:      "https://integrate.api.nvidia.com/v1",
+				Models:        []string{"meta/llama-3.1-8b-instruct"},
+				CredentialRef: &corev1.LocalObjectReference{Name: credentialName},
+			}},
+		},
+	}
+}
+
+// reqNames returns the sorted names of the mapped requests, so assertions do
+// not depend on list ordering.
+func reqNames(reqs []reconcile.Request) []string {
+	names := make([]string, 0, len(reqs))
+	for _, req := range reqs {
+		names = append(names, req.Name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// TestMapTemplateToInstancesMapsOnlyReferencingInstances verifies an
+// AgentTemplate event reconciles the instances whose spec.templateRef names it,
+// and leaves instances on other templates alone.
+func TestMapTemplateToInstancesMapsOnlyReferencingInstances(t *testing.T) {
+	r, _ := newTestReconciler(t,
+		testTemplateWithCredential("cubepilot", "cubepilot-llm"),
+		testTemplateWithCredential("other", "other-llm"),
+		testInstanceNamed("a-cubepilot", "cubepilot", "a"),
+		testInstanceNamed("b-other", "other", "b"),
+	)
+
+	got := reqNames(r.mapTemplateToInstances(context.Background(), testTemplateWithCredential("cubepilot", "cubepilot-llm")))
+	want := []string{"a-cubepilot"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("mapTemplateToInstances = %v, want %v -- a template change must reconcile only the instances referencing it", got, want)
+	}
+}
+
+// TestMapSecretToInstancesPlatformKubeconfigMapsAllInstances verifies the shared
+// platform kubeconfig maps to every instance: every reconcile reads it (its
+// resourceVersion feeds the Pod's kubeconfig-revision fingerprint).
+func TestMapSecretToInstancesPlatformKubeconfigMapsAllInstances(t *testing.T) {
+	r, _ := newTestReconciler(t,
+		testTemplateWithCredential("cubepilot", "cubepilot-llm"),
+		testInstanceNamed("a-cubepilot", "cubepilot", "a"),
+		testInstanceNamed("b-cubepilot", "cubepilot", "b"),
+	)
+
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: k8s.KubeconfigSecretName, Namespace: testNamespace}}
+	got := reqNames(r.mapSecretToInstances(context.Background(), secret))
+	want := []string{"a-cubepilot", "b-cubepilot"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("mapSecretToInstances(%s) = %v, want %v -- the platform kubeconfig is read by every reconcile", k8s.KubeconfigSecretName, got, want)
+	}
+}
+
+// TestMapSecretToInstancesUserKubeconfigMapsOnlyItsOwner verifies a per-user
+// kubeconfig Secret maps to that user's instances only.
+func TestMapSecretToInstancesUserKubeconfigMapsOnlyItsOwner(t *testing.T) {
+	r, _ := newTestReconciler(t,
+		testTemplateWithCredential("cubepilot", "cubepilot-llm"),
+		testInstanceNamed("a-cubepilot", "cubepilot", "zhang.wei"),
+		testInstanceNamed("b-cubepilot", "cubepilot", "li.na"),
+	)
+
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: k8s.UserKubeconfigSecretFor("zhang.wei"), Namespace: testNamespace}}
+	got := reqNames(r.mapSecretToInstances(context.Background(), secret))
+	want := []string{"a-cubepilot"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("mapSecretToInstances(%s) = %v, want %v -- another user's kubeconfig is not read by this instance's reconcile",
+			k8s.UserKubeconfigSecretFor("zhang.wei"), got, want)
+	}
+}
+
+// TestMapSecretToInstancesCredentialMapsReferencingInstances verifies a model
+// credential Secret maps to the instances whose template references it.
+func TestMapSecretToInstancesCredentialMapsReferencingInstances(t *testing.T) {
+	r, _ := newTestReconciler(t,
+		testTemplateWithCredential("cubepilot", "cubepilot-llm"),
+		testTemplateWithCredential("other", "other-llm"),
+		testInstanceNamed("a-cubepilot", "cubepilot", "a"),
+		testInstanceNamed("b-other", "other", "b"),
+	)
+
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "cubepilot-llm", Namespace: testNamespace}}
+	got := reqNames(r.mapSecretToInstances(context.Background(), secret))
+	want := []string{"a-cubepilot"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("mapSecretToInstances(cubepilot-llm) = %v, want %v -- only the instance whose template references the credential reads it", got, want)
+	}
+}
+
+// TestMapSecretToInstancesIgnoresUnrelatedSecret verifies a Secret no reconcile
+// reads maps to nothing, instead of waking every instance in the namespace.
+func TestMapSecretToInstancesIgnoresUnrelatedSecret(t *testing.T) {
+	r, _ := newTestReconciler(t,
+		testTemplateWithCredential("cubepilot", "cubepilot-llm"),
+		testInstanceNamed("a-cubepilot", "cubepilot", "a"),
+	)
+
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "openclaw-config", Namespace: testNamespace}}
+	if got := reqNames(r.mapSecretToInstances(context.Background(), secret)); len(got) != 0 {
+		t.Errorf("mapSecretToInstances(openclaw-config) = %v, want none -- no reconcile reads that Secret", got)
+	}
+}
+
+// TestMapSecretToInstancesIgnoresForeignScope verifies the mapper is inert for
+// objects it does not own the mapping for: a Secret outside the platform
+// namespace (the cache is namespace-scoped, this is the belt-and-braces guard)
+// and a non-Secret object.
+func TestMapSecretToInstancesIgnoresForeignScope(t *testing.T) {
+	r, _ := newTestReconciler(t,
+		testTemplateWithCredential("cubepilot", "cubepilot-llm"),
+		testInstanceNamed("a-cubepilot", "cubepilot", "a"),
+	)
+
+	foreign := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: k8s.KubeconfigSecretName, Namespace: "kube-system"}}
+	if got := reqNames(r.mapSecretToInstances(context.Background(), foreign)); len(got) != 0 {
+		t.Errorf("mapSecretToInstances(secret in kube-system) = %v, want none", got)
+	}
+
+	if got := reqNames(r.mapSecretToInstances(context.Background(), testInstance())); len(got) != 0 {
+		t.Errorf("mapSecretToInstances(non-Secret) = %v, want none", got)
+	}
+}
+
+// TestMapTemplateToInstancesIgnoresForeignTemplate verifies a template outside
+// the platform namespace is inert even when its name collides with one the
+// instances reference. Reconcile resolves templates in the platform namespace
+// only (templateFor), so a foreign template is not the object those instances
+// read -- waking them for it is exactly the fan-out this mapping removes. The
+// cache is namespace-scoped, so this is the belt-and-braces guard, mirroring
+// the Secret mapper.
+func TestMapTemplateToInstancesIgnoresForeignTemplate(t *testing.T) {
+	r, _ := newTestReconciler(t,
+		testTemplateWithCredential("cubepilot", "cubepilot-llm"),
+		testInstanceNamed("a-cubepilot", "cubepilot", "a"),
+	)
+
+	foreign := testTemplateWithCredential("cubepilot", "cubepilot-llm")
+	foreign.Namespace = "other"
+	if got := reqNames(r.mapTemplateToInstances(context.Background(), foreign)); len(got) != 0 {
+		t.Errorf("mapTemplateToInstances(template in namespace other) = %v, want none -- Reconcile never reads a template outside the platform namespace", got)
 	}
 }

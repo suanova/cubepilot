@@ -68,7 +68,7 @@ type ResolvedAgentConfig struct {
 	// means "adds nothing". Only enforced under Allowlist policy.
 	Allowlist []v1alpha1.AllowlistRule `json:"allowlist,omitempty"`
 	// DevicePublicKey is the platform's operator device public key for this
-	// agent's gateway (HITL approvals, issue #20). Transport-only: filled by
+	// agent's gateway (gateway channel, issue #20). Transport-only: filled by
 	// the API when serving the internal config (the supervisor uses it to
 	// approve the device pairing), never part of resolver output.
 	DevicePublicKey string `json:"devicePublicKey,omitempty"`
@@ -88,6 +88,21 @@ type ResolvedAgentConfig struct {
 type ResolvedCredential struct {
 	Env        string `json:"env"`
 	SecretName string `json:"secretName"`
+}
+
+// MergeInstructions composes the managed AGENTS.md section's instructions from the
+// template's default and the instance's user instructions: both trimmed, joined by a
+// blank line. Resolve renders through it and the API's size checks validate through it.
+func MergeInstructions(template, user string) string {
+	t := strings.TrimSpace(template)
+	u := strings.TrimSpace(user)
+	switch {
+	case t == "":
+		return u
+	case u == "":
+		return t
+	}
+	return t + "\n\n" + u
 }
 
 // Empty reports whether the config is the zero default (no instance -- the
@@ -181,17 +196,10 @@ func (r *Resolver) Resolve(ctx context.Context, user, agent string) (*ResolvedAg
 					SecretName: pr.CredentialRef.Name,
 				})
 			}
-			// Final instructions are the template's instructions with the
-			// user's appended (design §3.2). There is no platform-level text
-			// layer: the safety boundary is enforced by mechanism -- the
-			// per-user read-only RBAC, the allowlist and the HITL gate -- not
-			// by prompt text.
-			if ui := strings.TrimSpace(inst.Spec.UserInstructions); ui != "" {
-				if cfg.Instructions != "" {
-					cfg.Instructions += "\n\n"
-				}
-				cfg.Instructions += ui
-			}
+			// Final instructions are the template's with the user's appended (design
+			// §3.2), composed by MergeInstructions. There is no platform-level text
+			// layer: the safety boundary is mechanism, not prompt text.
+			cfg.Instructions = MergeInstructions(def.Spec.Instructions, inst.Spec.UserInstructions)
 			// Model selection: only an explicitly chosen model
 			// (instance.selectedModel) is sent as the per-turn override, so the
 			// agent's default model is whatever the runtime's configured primary
