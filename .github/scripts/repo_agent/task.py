@@ -445,7 +445,7 @@ def main() -> int:
         hits = scan_secrets(diff_text, allowed)
         if hits:
             raise TaskError("possible secret detected in generated changes; refusing to push")
-        if scan_secret_warnings(diff_text, allowed):
+        if action != "cherrypick" and scan_secret_warnings(diff_text, allowed):
             summary_text = (
                 f"{summary_text} (warning: possible hardcoded credential patterns; review carefully)"
             ).strip()

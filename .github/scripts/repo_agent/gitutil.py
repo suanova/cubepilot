@@ -21,21 +21,31 @@ HIGH_CONFIDENCE_PATTERNS = [
     re.compile(r"AKIA[0-9A-Z]{16}"),
     re.compile(r"\bsk-[A-Za-z0-9_\-]{20,}\b"),
 ]
-_VALUE_CHARS = r"[A-Za-z0-9_\-+/=.]"
+_KEY_PREFIX = r"""(?i:["']?(?:""" + _KEY_NAMES + r""")["']?)[ \t]*[:=][ \t]*"""
 GENERIC_SECRET_PATTERNS = [
-    re.compile(
-        r"""(?i:["']?(?:""" + _KEY_NAMES + r""")["']?)[ \t]*[:=][ \t]*["']""" + _VALUE_CHARS + r"""{24,}["']"""
-    ),
-    re.compile(
-        r"""(?i:["']?(?:""" + _KEY_NAMES + r""")["']?)[ \t]*[:=][ \t]*""" + _VALUE_CHARS + r"""{24,}[ \t]*(?:[,;]?[ \t]*(?:#.*)?$)"""
-    ),
+    re.compile(_KEY_PREFIX + r"""["'][^"'\n]{24,}["']"""),
+    re.compile(_KEY_PREFIX + r"""[A-Za-z0-9_\-]{24,}[ \t]*(?:[,;]?[ \t]*(?:#.*)?$)"""),
 ]
 SECRET_PATTERNS = HIGH_CONFIDENCE_PATTERNS + GENERIC_SECRET_PATTERNS
 SECRET_MULTILINE_PATTERNS = [
     re.compile(
-        r"""(?i:["']?(?:""" + _KEY_NAMES + r""")["']?)[ \t]*:[ \t]*\n[ \t]*["']?""" + _VALUE_CHARS + r"""{24,}["']?[ \t]*$""",
+        r"""(?i:["']?(?:""" + _KEY_NAMES + r""")["']?)[ \t]*:[ \t]*\n[ \t]*"""
+        r"""["']?[^\s"']{24,}["']?[ \t]*(?:[,;]?[ \t]*(?:#.*)?)?$""",
         re.MULTILINE,
     ),
+]
+REDACT_QUOTED_PATTERNS = [
+    re.compile(
+        r"""(?i:["']?(?:""" + _KEY_NAMES + r""")["']?[ \t]*[:=][ \t]*)["']([^"'\n]{24,})["']""",
+        re.MULTILINE,
+    ),
+    re.compile(
+        r"""(?i:["']?(?:""" + _KEY_NAMES + r""")["']?[ \t]*:[ \t]*\n[ \t]*)["']?([^\s"']{24,})["']?""",
+        re.MULTILINE,
+    ),
+]
+REDACT_UNQUOTED_PATTERNS = [
+    re.compile(r"""(?i:["']?(?:""" + _KEY_NAMES + r""")["']?[ \t]*[:=][ \t]*)([A-Za-z0-9_\-]{24,})""", re.MULTILINE),
 ]
 
 
@@ -420,8 +430,18 @@ def add_assisted_by_to_range(wt: str, base_ref: str) -> None:
 
 def redact_secrets(text: str) -> str:
     redacted = text
-    for pattern in SECRET_PATTERNS + SECRET_MULTILINE_PATTERNS:
+    for pattern in HIGH_CONFIDENCE_PATTERNS:
         redacted = pattern.sub("[REDACTED]", redacted)
+    for pattern in REDACT_QUOTED_PATTERNS + REDACT_UNQUOTED_PATTERNS:
+        def repl(match: re.Match) -> str:
+            base = match.group(0)
+            for idx in range(1, (match.lastindex or 0) + 1):
+                start, end = match.span(idx)
+                if start != -1:
+                    return base[: start - match.start()] + "[REDACTED]" + base[end - match.start() :]
+            return "[REDACTED]"
+
+        redacted = pattern.sub(repl, redacted)
     return redacted
 
 
