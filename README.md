@@ -27,8 +27,7 @@ browser (host) -- kubectl port-forward --- inside the kind cluster:
   K8s API (client-go / controller-runtime): AgentInstance -> Pod/PVC/Service
 ```
 
-- Per-user isolation = **Pod + dedicated PVC** (NFR-002); sessions persist on
-  each PVC (FR-M2-004).
+- Per-user isolation = **Pod + dedicated PVC**; sessions persist on each PVC.
 - Skill catalog = OpenClaw **Skills** (`internal/skill/skills/*/SKILL.md`,
   embedded in the API, which seeds them as Skill CRs; the in-Pod supervisor
   renders the instance's enabled subset into its workspace) plus
@@ -154,11 +153,13 @@ workflow):
 @suanova-bot finish the follow up described in the PR description
 ```
 
-- `/cherrypick` and its `/cherry-pick` alias cherry-pick a `main` PR onto
-  existing target branches (quotes around branch names are accepted; separate
-  several targets with spaces). The cherry-pick keeps `-x` and opens a PR
-  against each target; nothing is merged automatically. Repeating the command
-  does not open a duplicate PR.
+- `/cherrypick` and its `/cherry-pick` alias cherry-pick a merged `main` or
+  `release-*` PR onto existing target branches (quotes around branch names are
+  accepted; separate several targets with spaces). This works in every
+  direction between `main` and `release-*` branches and between releases; the
+  target cannot be the PR's base or head branch. The cherry-pick keeps `-x` and
+  opens a PR against each target; nothing is merged automatically. Repeating
+  the command does not open a duplicate PR.
 - Commenting `/cherrypick` on an open PR queues the request: the workflow
   replies that it is queued and runs the cherry-pick automatically when the PR
   is merged (after revalidating permissions and target branches). A queued

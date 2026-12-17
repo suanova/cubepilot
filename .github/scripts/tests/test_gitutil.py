@@ -49,6 +49,14 @@ class ValidationTests(GitTestBase):
         self.assertFalse(gitutil.validate_branch_name("-evil", self.repo))
         self.assertFalse(gitutil.validate_branch_name("", self.repo))
 
+    def test_is_main_or_release_branch(self):
+        self.assertTrue(gitutil.is_main_or_release_branch("main"))
+        self.assertTrue(gitutil.is_main_or_release_branch("release-2.1"))
+        self.assertFalse(gitutil.is_main_or_release_branch("feature-x"))
+        self.assertFalse(gitutil.is_main_or_release_branch("mainline"))
+        self.assertFalse(gitutil.is_main_or_release_branch("release-notes"))
+        self.assertFalse(gitutil.is_main_or_release_branch("release-"))
+
     def test_scan_secrets(self):
         fake_gh = "ghp_" + "1234567890abcdefghijklmnopqrstuvwxyz"
         fake_sk = "sk-" + "123456789012345678901234"

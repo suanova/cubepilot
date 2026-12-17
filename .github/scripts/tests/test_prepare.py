@@ -186,7 +186,7 @@ class PrepareTests(unittest.TestCase):
         self.assertEqual(out["command"], "cherrypick")
         self.assertEqual(out["targets"], "release-2.0")
         self.assertTrue(any("release-2.1" in c for c in gh.comments))
-        self.assertTrue(any("cannot cherry-pick into main" in c for c in gh.comments))
+        self.assertTrue(any("cannot cherry-pick into the PR's base branch" in c for c in gh.comments))
         self.assertIn("repo-agent-queue:", issue_comments[2]["body"])
         self.assertIn("repo-agent-queue:", issue_comments[3]["body"])
 
@@ -393,7 +393,7 @@ class PrepareTests(unittest.TestCase):
         self.assertEqual(self.run_prepare(gh), 0)
         self.assertEqual(self.outputs(), {})
 
-    def test_merge_event_non_main_consumes_markers(self):
+    def test_merge_event_release_base_dispatches_cross_release(self):
         pr = {
             "number": 7,
             "merged": True,
@@ -409,10 +409,112 @@ class PrepareTests(unittest.TestCase):
         ]
         gh = FakeGitHub(permission={"alice": "write"}, comments=issue_comments)
         self.assertEqual(self.run_prepare(gh), 0)
+        self.assertEqual(self.outputs()["targets"], "release-2.1")
+        self.assertIn("repo-agent-queue:", issue_comments[1]["body"])
+
+    def test_merge_event_release_base_dispatches_to_main(self):
+        pr = {
+            "number": 7,
+            "merged": True,
+            "base": {"ref": "release-2.1"},
+            "head": {"ref": "feature"},
+        }
+        with open(self.event_path, "w", encoding="utf-8") as fh:
+            json.dump({"action": "closed", "pull_request": pr}, fh)
+        marker = prepare._encode_queue_marker(11, ["main"], "alice")
+        issue_comments = [
+            source(11, "alice", "/cherrypick main"),
+            {"id": 21, "user": {"login": "github-actions[bot]", "type": "Bot"}, "body": queued(marker)}
+        ]
+        gh = FakeGitHub(permission={"alice": "write"}, comments=issue_comments)
+        self.assertEqual(self.run_prepare(gh), 0)
+        self.assertEqual(self.outputs()["targets"], "main")
+
+    def test_merge_event_unsupported_base_consumes_markers(self):
+        pr = {
+            "number": 7,
+            "merged": True,
+            "base": {"ref": "feature-base"},
+            "head": {"ref": "feature"},
+        }
+        with open(self.event_path, "w", encoding="utf-8") as fh:
+            json.dump({"action": "closed", "pull_request": pr}, fh)
+        marker = prepare._encode_queue_marker(11, ["release-2.1"], "alice")
+        issue_comments = [
+            source(11, "alice", "/cherrypick release-2.1"),
+            {"id": 21, "user": {"login": "github-actions[bot]", "type": "Bot"}, "body": queued(marker)}
+        ]
+        gh = FakeGitHub(permission={"alice": "write"}, comments=issue_comments)
+        self.assertEqual(self.run_prepare(gh), 0)
         self.assertEqual(self.outputs(), {})
         self.assertNotIn("repo-agent-queue:", issue_comments[1]["body"])
         self.assertIn("processed", issue_comments[1]["body"])
-        self.assertTrue(any("not `main`" in c for c in gh.comments))
+        self.assertTrue(any("`release-*`" in c for c in gh.comments))
+
+    def test_cherrypick_from_release_to_main(self):
+        self.write_event("/cherrypick main")
+        gh = FakeGitHub(
+            pull={
+                "merged_at": "2026-01-01T00:00:00Z",
+                "base": {"ref": "release-2.1"},
+                "head": {"ref": "feature-x"},
+            }
+        )
+        self.assertEqual(self.run_prepare(gh), 0)
+        self.assertEqual(self.outputs()["targets"], "main")
+
+    def test_cherrypick_between_releases(self):
+        self.write_event("/cherrypick release-2.2")
+        gh = FakeGitHub(
+            pull={
+                "merged_at": "2026-01-01T00:00:00Z",
+                "base": {"ref": "release-2.1"},
+                "head": {"ref": "feature-x"},
+            }
+        )
+        self.assertEqual(self.run_prepare(gh), 0)
+        self.assertEqual(self.outputs()["targets"], "release-2.2")
+
+    def test_cherrypick_into_base_branch_rejected(self):
+        self.write_event("/cherrypick release-2.1")
+        gh = FakeGitHub(
+            pull={
+                "merged_at": "2026-01-01T00:00:00Z",
+                "base": {"ref": "release-2.1"},
+                "head": {"ref": "feature-x"},
+            }
+        )
+        self.assertEqual(self.run_prepare(gh), 0)
+        self.assertEqual(self.outputs(), {})
+        self.assertIn("base branch", gh.comments[0])
+
+    def test_cherrypick_from_feature_base_rejected(self):
+        self.write_event("/cherrypick main")
+        gh = FakeGitHub(
+            pull={
+                "merged_at": "2026-01-01T00:00:00Z",
+                "base": {"ref": "feature-base"},
+                "head": {"ref": "feature-x"},
+            }
+        )
+        self.assertEqual(self.run_prepare(gh), 0)
+        self.assertEqual(self.outputs(), {})
+        self.assertIn("release-* branch", gh.comments[0])
+
+    def test_cherrypick_open_release_pr_to_main_queued(self):
+        self.write_event("/cherry-pick main")
+        gh = FakeGitHub(
+            pull={
+                "merged_at": None,
+                "state": "open",
+                "base": {"ref": "release-2.1"},
+                "head": {"ref": "feature-x"},
+            }
+        )
+        self.assertEqual(self.run_prepare(gh), 0)
+        self.assertEqual(self.outputs(), {})
+        self.assertIn("queued", gh.comments[0])
+        self.assertIn("repo-agent-queue:", gh.comments[0])
 
     def test_permission_404_is_none(self):
         api = GitHub("token", "owner/repo")

@@ -26,6 +26,7 @@ from .gitutil import (
     identity_args,
     is_ancestor,
     is_ignored,
+    is_main_or_release_branch,
     pr_commits_for_cherrypick,
     push_branch,
     redact_secrets,
@@ -257,7 +258,7 @@ def main() -> int:
 
         commits_to_pick: list[str] = []
         commits_error = ""
-        if pr and pr.get("merged_at") and (pr.get("base") or {}).get("ref") == "main":
+        if pr and pr.get("merged_at") and is_main_or_release_branch((pr.get("base") or {}).get("ref") or ""):
             try:
                 commits_to_pick = pr_commits_for_cherrypick(api, workspace, pr)
             except Exception as exc:  # noqa: BLE001
@@ -336,15 +337,16 @@ def main() -> int:
             if not pr.get("merged_at"):
                 raise TaskError(f"PR #{number} is not merged; cannot cherry-pick")
             pr_source_base = (pr.get("base") or {}).get("ref")
-            if pr_source_base != "main":
+            if not is_main_or_release_branch(pr_source_base or ""):
                 raise TaskError(
-                    f"only PRs merged into main can be cherry-picked (this one targets '{pr_source_base}')"
+                    f"only PRs merged into main or a release-* branch can be cherry-picked "
+                    f"(this one targets '{pr_source_base}')"
                 )
             target = str(result.get("target_branch") or "").strip()
             if not validate_branch_name(target, workspace):
                 raise TaskError(f"agent returned an invalid target branch: {target!r}")
-            if target == "main":
-                raise TaskError("cannot cherry-pick into main")
+            if target == pr_source_base:
+                raise TaskError(f"cannot cherry-pick into the PR's base branch '{pr_source_base}'")
             head_ref = (pr.get("head") or {}).get("ref")
             if target == head_ref:
                 raise TaskError(f"target '{target}' matches this PR's head branch")
