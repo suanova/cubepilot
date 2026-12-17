@@ -27,14 +27,15 @@ HIGH_CONFIDENCE_PATTERNS = [
     re.compile(r"AKIA[0-9A-Z]{16}"),
     re.compile(r"\bsk-[A-Za-z0-9_\-]{20,}\b"),
     re.compile(
-        r"""(?i:["']?authorization["']?[ \t]*[:=][ \t]*["']?bearer[ \t]+[A-Za-z0-9._~+/=-]{20,}["']?)"""
+        r"""(?i:["']?authorization["']?[ \t]*[:=][ \t]*["']?(?:bearer|basic|digest|token)[ \t]+[^\s"']{8,}["']?)"""
     ),
 ]
 _KEY_PREFIX = r"(?i:[\"']?(?:" + _KEY_NAMES + r")[\"']?)[ \t]*[:=][ \t]*"
-_VALUE_TOKEN = r"[A-Za-z0-9_\-+/=.~%@:]"
+_VALUE_TOKEN = r"[A-Za-z0-9_\-+/=.~%@:$!&|`]"
 GENERIC_SECRET_PATTERNS = [
     re.compile(_KEY_PREFIX + r'"(?:[^"\\\n]|\\.){24,}"'),
     re.compile(_KEY_PREFIX + r"'(?:[^'\\\n]|\\.){24,}'"),
+    re.compile(_KEY_PREFIX + r"`[^`\n]{24,}`"),
     re.compile(_KEY_PREFIX + _VALUE_TOKEN + r"{24,}[ \t]*(?:[,;}].*|#.*)?$"),
 ]
 SECRET_PATTERNS = HIGH_CONFIDENCE_PATTERNS + GENERIC_SECRET_PATTERNS
@@ -386,7 +387,7 @@ def diff_has_conflict_markers(
 ) -> list[str]:
     import ast
 
-    proc = git(wt, "diff", "--unified=0", f"{base_ref}...HEAD")
+    proc = git(wt, "diff", "--text", "--unified=0", f"{base_ref}...HEAD")
     bad = []
     current_file = ""
     in_hunk = False
@@ -550,8 +551,8 @@ def _flow_scan_line(
                 quote = None
         elif ch == "#" and (idx == 0 or line[idx - 1] in " \t"):
             break
-        elif ch in ('"', "'") and (
-            idx == 0 or line[idx - 1] in " \t:[{,"
+        elif ch in ('"', "'", "`") and (
+            idx == 0 or line[idx - 1] in " \t:[{,=("
         ):
             quote = ch
         elif ch in "{[":
@@ -621,6 +622,8 @@ def _scan_quote_line(line: str, delim: str, escaped: bool = False) -> tuple[bool
             idx += 1
         return False, escaped
     idx = 0
+    if delim == "`":
+        return "`" in line, False
     while idx < len(line):
         if line[idx] == "'":
             if idx + 1 < len(line) and line[idx + 1] == "'":
@@ -654,8 +657,8 @@ def _scan_quoted(rest: str, delim: str) -> tuple[bool, str]:
         else:
             pos = 0
             while pos < len(body):
-                if body[pos] == "'":
-                    if pos + 1 < len(body) and body[pos + 1] == "'":
+                if body[pos] == delim:
+                    if delim == "'" and pos + 1 < len(body) and body[pos + 1] == "'":
                         pos += 2
                         continue
                     idx = pos
@@ -665,7 +668,7 @@ def _scan_quoted(rest: str, delim: str) -> tuple[bool, str]:
 
 
 def _quote_state(rest: str) -> tuple[bool, str, bool]:
-    for delim in (_TQ_D, _TQ_S, '"', "'"):
+    for delim in (_TQ_D, _TQ_S, '"', "'", "`"):
         if rest.startswith(delim):
             closed, escaped_end = _scan_quote_line(rest[len(delim) :], delim, False)
             return (not closed), delim, escaped_end
@@ -696,7 +699,7 @@ def _is_inside_quotes(line: str, pos: int) -> bool:
                 quote = None
         elif ch == "#" and (idx == 0 or line[idx - 1] in " \t"):
             return False
-        elif ch in ('"', "'") and (
+        elif ch in ('"', "'", "`") and (
             idx == 0 or line[idx - 1] in " \t:=,[{("
         ):
             quote = ch
@@ -710,7 +713,7 @@ def _redact_line_secrets(line: str) -> str:
         rest = _strip_yaml_prefix(line[match.end():].strip())
         if not rest:
             continue
-        quote_delim = next((d for d in (_TQ_D, _TQ_S, '"', "'") if rest.startswith(d)), "")
+        quote_delim = next((d for d in (_TQ_D, _TQ_S, '"', "'", "`") if rest.startswith(d)), "")
         if quote_delim:
             _, value = _scan_quoted(rest, quote_delim)
             if len(value) >= 24 or re.search(r"""["'][^"'\n]{24,}["']""", rest):

@@ -118,7 +118,7 @@ def _incoming_dropped(wt: str, path: str, sha: str) -> bool:
     except OSError:
         return False
     diff = git(
-        wt, "--literal-pathspecs", "diff", "--unified=0", f"{sha}^", sha, "--", path, check=False
+        wt, "--literal-pathspecs", "diff", "--text", "--unified=0", f"{sha}^", sha, "--", path, check=False
     ).stdout
     if not diff.strip():
         return False
@@ -554,6 +554,15 @@ def main() -> int:
         state = redact_secrets(state)
         summary = redact_secrets(summary)
         pr_title = redact_secrets(pr_title)
+        if not ok and state.startswith("nothing to cherry-pick"):
+            try:
+                api.post_comment(
+                    pr_number,
+                    f"Cherry-pick to `{target}` not needed: the change is already present on `{target}`.",
+                )
+            except Exception as exc:  # noqa: BLE001
+                print(f"could not post no-op comment: {redact_secrets(str(exc))}", file=sys.stderr)
+            continue
         if not ok:
             files: list[str] = []
             try:
