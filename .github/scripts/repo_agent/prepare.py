@@ -44,6 +44,8 @@ def _decode_queue_markers(comments: list[dict]) -> list[dict]:
         user = comment.get("user") or {}
         if user.get("type") != "Bot" or user.get("login") not in _BOT_LOGINS:
             continue
+        if not comment.get("body", "").startswith("Cherry-pick queued:"):
+            continue
         for match in _QUEUE_MARKER_RE.finditer(comment.get("body", "")):
             try:
                 data = json.loads(base64.b64decode(match.group(1)).decode("utf-8"))
@@ -194,12 +196,9 @@ def _handle_merge_event(api: GitHub, repo: str, token: str, workspace: str, pr: 
             }
         )
     # Consume markers only after validation and dispatch succeed, so a timed-out prepare can be retried.
-    consume_failed = False
+    # Best-effort: a failed PATCH must not block dispatch of already validated targets.
     for marker_id, entry in consumed.items():
-        if not _consume_marker(api, marker_id, entry.get("marker_body", "")):
-            consume_failed = True
-    if consume_failed:
-        return 1
+        _consume_marker(api, marker_id, entry.get("marker_body", ""))
     if not targets:
         return 1 if errors else 0
     return 0

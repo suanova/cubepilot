@@ -53,6 +53,10 @@ class FakeGitHub:
                 return
 
 
+def queued(marker):
+    return f"Cherry-pick queued: will run after PR #7 is merged.\n\n{marker}"
+
+
 class PrepareTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="repo-agent-prepare-test-")
@@ -158,12 +162,12 @@ class PrepareTests(unittest.TestCase):
             {
                 "id": 21,
                 "user": {"login": "github-actions[bot]", "type": "Bot"},
-                "body": f"Cherry-pick queued.\n\n{alice_marker}",
+                "body": queued(alice_marker),
             },
             {
                 "id": 22,
                 "user": {"login": "github-actions[bot]", "type": "Bot"},
-                "body": f"Cherry-pick queued.\n\n{bob_marker}",
+                "body": queued(bob_marker),
             },
             {
                 "user": {"login": "alice", "type": "User"},
@@ -196,7 +200,7 @@ class PrepareTests(unittest.TestCase):
         gh = FakeGitHub(
             permission={"alice": "write"},
             comments=[
-                {"id": 21, "user": {"login": "github-actions[bot]", "type": "Bot"}, "body": marker}
+                {"id": 21, "user": {"login": "github-actions[bot]", "type": "Bot"}, "body": queued(marker)}
             ],
         )
         with mock.patch.object(prepare, "GitHub", return_value=gh), mock.patch.object(
@@ -259,7 +263,7 @@ class PrepareTests(unittest.TestCase):
         gh = FakeGitHub(
             permission={"alice": "write"},
             comments=[
-                {"id": 21, "user": {"login": "github-actions[bot]", "type": "Bot"}, "body": marker}
+                {"id": 21, "user": {"login": "github-actions[bot]", "type": "Bot"}, "body": queued(marker)}
             ],
         )
         self.assertEqual(self.run_prepare(gh), 0)
@@ -278,8 +282,8 @@ class PrepareTests(unittest.TestCase):
         first = prepare._encode_queue_marker(11, ["release-2.0"], "alice")
         second = prepare._encode_queue_marker(12, ["release-2.1"], "alice")
         issue_comments = [
-            {"id": 21, "user": {"login": "github-actions[bot]", "type": "Bot"}, "body": first},
-            {"id": 22, "user": {"login": "github-actions[bot]", "type": "Bot"}, "body": second},
+            {"id": 21, "user": {"login": "github-actions[bot]", "type": "Bot"}, "body": queued(first)},
+            {"id": 22, "user": {"login": "github-actions[bot]", "type": "Bot"}, "body": queued(second)},
         ]
         gh = FakeGitHub(permission={"alice": "write"}, comments=issue_comments)
         with mock.patch.object(prepare, "GitHub", return_value=gh), mock.patch.object(
@@ -301,7 +305,7 @@ class PrepareTests(unittest.TestCase):
             json.dump({"action": "closed", "pull_request": pr}, fh)
         marker = prepare._encode_queue_marker(11, ["release-2.0", "release-2.1"], "alice")
         issue_comments = [
-            {"id": 21, "user": {"login": "github-actions[bot]", "type": "Bot"}, "body": marker}
+            {"id": 21, "user": {"login": "github-actions[bot]", "type": "Bot"}, "body": queued(marker)}
         ]
         gh = FakeGitHub(permission={"alice": "write"}, comments=issue_comments)
         with mock.patch.object(prepare, "GitHub", return_value=gh), mock.patch.object(
@@ -312,7 +316,7 @@ class PrepareTests(unittest.TestCase):
         self.assertEqual(self.outputs(), {})
         self.assertIn("repo-agent-queue:", issue_comments[0]["body"])
 
-    def test_merge_event_consumption_failure_fails(self):
+    def test_merge_event_consumption_failure_still_dispatches(self):
         pr = {
             "number": 7,
             "merged": True,
@@ -323,11 +327,33 @@ class PrepareTests(unittest.TestCase):
             json.dump({"action": "closed", "pull_request": pr}, fh)
         marker = prepare._encode_queue_marker(11, ["release-2.0"], "alice")
         issue_comments = [
-            {"id": 21, "user": {"login": "github-actions[bot]", "type": "Bot"}, "body": marker}
+            {"id": 21, "user": {"login": "github-actions[bot]", "type": "Bot"}, "body": queued(marker)}
         ]
         gh = FakeGitHub(permission={"alice": "write"}, comments=issue_comments, update_error=True)
-        self.assertEqual(self.run_prepare(gh), 1)
+        self.assertEqual(self.run_prepare(gh), 0)
+        self.assertEqual(self.outputs()["targets"], "release-2.0")
         self.assertIn("repo-agent-queue:", issue_comments[0]["body"])
+
+    def test_merge_event_ignores_unprefixed_marker(self):
+        pr = {
+            "number": 7,
+            "merged": True,
+            "base": {"ref": "main"},
+            "head": {"ref": "feature"},
+        }
+        with open(self.event_path, "w", encoding="utf-8") as fh:
+            json.dump({"action": "closed", "pull_request": pr}, fh)
+        marker = prepare._encode_queue_marker(11, ["release-2.0"], "alice")
+        issue_comments = [
+            {
+                "id": 21,
+                "user": {"login": "suanova-bot[bot]", "type": "Bot"},
+                "body": f"Cherry-pick to `release-2.0` failed.\n\n- `{marker}`",
+            }
+        ]
+        gh = FakeGitHub(permission={"alice": "write"}, comments=issue_comments)
+        self.assertEqual(self.run_prepare(gh), 0)
+        self.assertEqual(self.outputs(), {})
 
     def test_merge_event_non_main_consumes_markers(self):
         pr = {
@@ -340,7 +366,7 @@ class PrepareTests(unittest.TestCase):
             json.dump({"action": "closed", "pull_request": pr}, fh)
         marker = prepare._encode_queue_marker(11, ["release-2.1"], "alice")
         issue_comments = [
-            {"id": 21, "user": {"login": "github-actions[bot]", "type": "Bot"}, "body": marker}
+            {"id": 21, "user": {"login": "github-actions[bot]", "type": "Bot"}, "body": queued(marker)}
         ]
         gh = FakeGitHub(permission={"alice": "write"}, comments=issue_comments)
         self.assertEqual(self.run_prepare(gh), 0)
