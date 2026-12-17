@@ -28,7 +28,6 @@ jobs:
     uses: suanova/ci-toolkit/.github/workflows/repo-agent.yaml@main
     secrets: inherit
     with:
-      toolkit_ref: main
       runner_labels: ${{ vars.CI_RUNNER_LABELS || 'ubuntu-latest' }}
       bot_client_id: ${{ vars.SUANOVA_BOT_CLIENT_ID }}
       llm_base_url: ${{ vars.AGENT_LLM_BASE_URL }}
