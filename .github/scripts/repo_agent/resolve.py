@@ -276,7 +276,8 @@ def _attempt(
                 reason = result.get("summary") or result.get("clarification") or result.get("status")
                 return False, f"agent did not resolve the conflict: {reason}", "", "", []
             summaries.append(redact_secrets(result.get("summary", "")))
-            if staged_file_has_conflict_markers(wt, conflicting):
+            allowed_markers = allowed_lines_for_files(wt, conflicting, [target_ref, *shas])
+            if staged_file_has_conflict_markers(wt, conflicting, allowed_markers):
                 return False, "conflict markers remain after agent resolution", "", "", []
             dropped = [path for path in conflicting if _incoming_dropped(wt, path, sha)]
             if dropped:
@@ -374,12 +375,12 @@ def _attempt(
         if missing:
             return False, "cherry-pick commits are missing from the generated branch: " + ", ".join(missing), "", "", []
         files = changed_files(wt, base)
-        if staged_file_has_conflict_markers(wt, files):
+        allowed = allowed_lines_for_files(wt, files, [base, *shas])
+        if staged_file_has_conflict_markers(wt, files, allowed):
             return False, "conflict markers remain in the generated changes", "", "", []
-        if diff_has_conflict_markers(wt, base):
+        if diff_has_conflict_markers(wt, base, allowed):
             return False, "conflict markers remain in the diff", "", "", []
         diff_text = git(wt, "diff", "--unified=0", f"{base}...HEAD").stdout
-        allowed = allowed_lines_for_files(wt, files, [base, *shas])
         if scan_secrets(diff_text, allowed):
             return False, "possible secret detected in generated changes; refusing to push", "", "", []
         if scan_secret_warnings(diff_text, allowed):

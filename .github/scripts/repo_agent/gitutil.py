@@ -267,15 +267,23 @@ def in_progress_operation(wt: str) -> str | None:
 _LENIENT_MARKER = re.compile(r"^(<{7}|\|{7}|>{7})(\s|$)")
 
 
-def _files_have_marker(wt: str, files: list[str], marker: re.Pattern) -> bool:
+def _files_have_marker(
+    wt: str,
+    files: list[str],
+    marker: re.Pattern,
+    allowed_lines: dict[str, set[str]] | None = None,
+) -> bool:
     for path in files:
         full = os.path.join(wt, path)
         if not os.path.isfile(full):
             continue
+        allowed = allowed_lines.get(path, set()) if allowed_lines else set()
         try:
             with open(full, encoding="utf-8", errors="ignore") as fh:
                 for line in fh:
                     if marker.match(line):
+                        if line.rstrip("\r\n") in allowed:
+                            continue
                         return True
         except OSError:
             continue
@@ -299,17 +307,41 @@ def has_text_conflict_markers(wt: str, files: list[str]) -> bool:
     return _files_have_marker(wt, files, _LENIENT_MARKER)
 
 
-def staged_file_has_conflict_markers(wt: str, files: list[str]) -> bool:
-    return _files_have_marker(wt, files, _LENIENT_MARKER)
+def staged_file_has_conflict_markers(
+    wt: str, files: list[str], allowed_lines: dict[str, set[str]] | None = None
+) -> bool:
+    return _files_have_marker(wt, files, _LENIENT_MARKER, allowed_lines)
 
 
-def diff_has_conflict_markers(wt: str, base_ref: str) -> list[str]:
+def diff_has_conflict_markers(
+    wt: str, base_ref: str, allowed_lines: dict[str, set[str]] | None = None
+) -> list[str]:
+    import ast
+
     proc = git(wt, "diff", "--unified=0", f"{base_ref}...HEAD")
     bad = []
+    current_file = ""
     for line in proc.stdout.splitlines():
+        if line.startswith("diff --git "):
+            current_file = ""
+            continue
+        if line.startswith("+++ "):
+            spec = line[4:].strip()
+            if spec.startswith('"'):
+                try:
+                    decoded = ast.literal_eval(spec)
+                except Exception:
+                    decoded = spec.strip('"')
+                current_file = decoded[2:] if decoded.startswith("b/") else decoded
+            elif spec.startswith("b/"):
+                current_file = spec[2:]
+            continue
         if line.startswith("+") and not line.startswith("+++"):
             content = line[1:]
             if _LENIENT_MARKER.match(content):
+                allowed = allowed_lines.get(current_file, set()) if allowed_lines else set()
+                if content.rstrip("\r") in allowed:
+                    continue
                 bad.append(content)
     return bad
 
@@ -445,7 +477,10 @@ def _redact_pem(text: str) -> str:
             out.append(line[: header.start()] + "[REDACTED]" + line[header.end() :])
             i += 1
             while i < len(lines):
-                stripped = lines[i].strip().lstrip("-+ ")
+                raw_line = lines[i].lstrip(" \t")
+                if raw_line[:1] in "+-":
+                    raw_line = raw_line[1:]
+                stripped = raw_line.strip()
                 newline = lines[i][len(lines[i].rstrip("\r\n")) :]
                 if stripped.startswith("-----END ") and "PRIVATE KEY" in stripped:
                     out.append("[REDACTED]" + newline)
@@ -453,7 +488,7 @@ def _redact_pem(text: str) -> str:
                     break
                 if (
                     stripped == ""
-                    or re.match(r"^[A-Za-z][A-Za-z0-9-]*: ", stripped)
+                    or re.match(r"^(?:Version|Comment|Hash|MessageID): ", stripped)
                     or re.match(r"^[A-Za-z0-9+/=]{8,}$", stripped)
                 ):
                     out.append("[REDACTED]" + newline)
@@ -487,16 +522,44 @@ def _quote_unterminated(rest: str) -> bool:
     return True
 
 
+def _strip_yaml_prefix(rest: str) -> str:
+    while rest[:1] in ("&", "!"):
+        parts = rest.split(None, 1)
+        if len(parts) < 2:
+            break
+        rest = parts[1]
+    return rest
+
+
+def _line_has_closing_quote(line: str, quote: str) -> bool:
+    idx = 0
+    escaped = False
+    while idx < len(line):
+        ch = line[idx]
+        if quote == '"':
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                return True
+        else:
+            if ch == "\\" and idx + 1 < len(line):
+                idx += 2
+                continue
+            if ch == "'":
+                if idx + 1 < len(line) and line[idx + 1] == "'":
+                    idx += 2
+                    continue
+                return True
+        idx += 1
+    return False
+
+
 def _redact_line_secrets(line: str) -> str:
     newline = line[len(line.rstrip("\r\n")):]
     for match in _KEY_ASSIGN_RE.finditer(line):
-        rest = line[match.end():].strip()
-        while rest[:1] in ("&", "!"):
-            parts = rest.split(None, 1)
-            if len(parts) < 2:
-                rest = ""
-                break
-            rest = parts[1]
+        rest = _strip_yaml_prefix(line[match.end():].strip())
         if not rest or rest.startswith("("):
             continue
         if rest[:1] in ('"', "'"):
@@ -538,28 +601,33 @@ def redact_secrets(text: str) -> str:
         stripped_line = line.rstrip("\r\n")
         yaml_match = _YAML_KEY_RE.match(stripped_line)
         if yaml_match:
-            rest = stripped_line[yaml_match.end() :].strip()
+            rest = _strip_yaml_prefix(stripped_line[yaml_match.end() :].strip())
             unterminated = _quote_unterminated(rest)
             block_like = (
                 rest == ""
                 or rest.startswith(("|", ">"))
                 or unterminated
                 or rest.startswith("#")
+                or bool(re.fullmatch(r"[&!][A-Za-z0-9_-]*", rest))
             )
             if block_like:
-                indent = line[: len(line) - len(line.lstrip(" \t"))]
-                newline = line[len(stripped_line) :]
-                out.append(indent + "[REDACTED]" + newline)
-                key_col = len(indent) + (
-                    2 if stripped_line[len(indent) :].startswith("- ") else 0
+                key_match = _KEY_ASSIGN_RE.search(line)
+                prefix = (
+                    line[: key_match.start()]
+                    if key_match
+                    else line[: len(line) - len(line.lstrip(" \t"))]
                 )
+                newline = line[len(stripped_line) :]
+                out.append(prefix + "[REDACTED]" + newline)
+                key_col = len(prefix)
+                quote = rest[0] if unterminated and rest[:1] in ('"', "'") else None
                 j = i + 1
                 while j < len(lines):
                     nxt = lines[j]
                     nxt_newline = nxt[len(nxt.rstrip("\r\n")) :]
-                    if unterminated:
+                    if quote is not None:
                         out.append("[REDACTED]" + nxt_newline)
-                        if not _quote_unterminated(nxt.strip()):
+                        if _line_has_closing_quote(nxt, quote):
                             j += 1
                             break
                         j += 1
@@ -572,6 +640,24 @@ def redact_secrets(text: str) -> str:
                     if nxt_indent <= key_col:
                         break
                     out.append(nxt[:nxt_indent] + "[REDACTED]" + nxt_newline)
+                    j += 1
+                i = j
+                continue
+        assign = _KEY_ASSIGN_RE.search(line)
+        if assign:
+            rest = _strip_yaml_prefix(line[assign.end() :].strip())
+            if rest[:1] in ('"', "'") and not _line_has_closing_quote(rest[1:], rest[0]):
+                quote = rest[0]
+                newline = line[len(stripped_line) :]
+                out.append(line[: assign.start()] + "[REDACTED]" + newline)
+                j = i + 1
+                while j < len(lines):
+                    nxt = lines[j]
+                    nxt_newline = nxt[len(nxt.rstrip("\r\n")) :]
+                    out.append("[REDACTED]" + nxt_newline)
+                    if _line_has_closing_quote(nxt, quote):
+                        j += 1
+                        break
                     j += 1
                 i = j
                 continue
@@ -602,13 +688,14 @@ def commit_already_applied(wt: str, base_ref: str, sha: str) -> bool:
             return True
     # A combined/edited version of the change may not match patch-id; test whether
     # the incoming diff can be reverse-applied to the current worktree.
-    patch = git(wt, "diff", "--binary", f"{sha}^", sha, check=False, binary=True)
+    patch = git(wt, "diff", "--binary", "--unified=0", f"{sha}^", sha, check=False, binary=True)
     if patch.returncode == 0 and patch.stdout.strip():
         applied = git(
             wt,
             "apply",
             "--reverse",
             "--check",
+            "--unidiff-zero",
             "--whitespace=nowarn",
             "-",
             input_bytes=patch.stdout,
