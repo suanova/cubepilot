@@ -6,6 +6,7 @@ import os
 import re
 import sys
 import time
+from collections import Counter
 
 from .agent import AgentError, run_agent
 from .github_api import GitHub, GitHubError
@@ -103,30 +104,55 @@ def _staged_snapshot(wt: str) -> dict[str, list[str]]:
     return {path: sorted(entries) for path, entries in snap.items()}
 
 
-def _incoming_added_lines(wt: str, path: str, sha: str) -> list[str]:
-    proc = git(wt, "diff", "--unified=0", f"{sha}^", sha, "--", path, check=False)
-    if proc.returncode != 0:
-        return []
-    return [
-        line[1:].rstrip("\r")
-        for line in proc.stdout.splitlines()
-        if line.startswith("+") and not line.startswith("+++")
-    ]
-
-
 def _incoming_dropped(wt: str, path: str, sha: str) -> bool:
     full = os.path.join(wt, path)
     head_proc = git(wt, "show", f"HEAD:{path}", check=False, binary=True)
     incoming_proc = git(wt, "show", f"{sha}:{path}", check=False, binary=True)
     if not os.path.isfile(full):
         return head_proc.returncode == 0 and incoming_proc.returncode == 0
-    if _file_matches_ref(wt, path, "HEAD") is not True:
+    try:
+        with open(full, encoding="utf-8", errors="ignore") as fh:
+            resolved = fh.read().splitlines()
+    except OSError:
         return False
-    if head_proc.returncode != 0:
+    diff = git(
+        wt, "--literal-pathspecs", "diff", "--unified=0", f"{sha}^", sha, "--", path, check=False
+    ).stdout
+    if not diff.strip():
         return False
-    head_lines = set(head_proc.stdout.decode("utf-8", "ignore").splitlines())
-    added = _incoming_added_lines(wt, path, sha)
-    return any(line not in head_lines for line in added)
+    head_lines = (
+        head_proc.stdout.decode("utf-8", "ignore").splitlines()
+        if head_proc.returncode == 0
+        else []
+    )
+    head_counts = Counter(head_lines)
+    resolved_counts = Counter(resolved)
+    hunks: list[list[tuple[str, str]]] = []
+    current: list[tuple[str, str]] | None = None
+    for line in diff.splitlines():
+        if line.startswith("@@"):
+            current = []
+            hunks.append(current)
+            continue
+        if current is None:
+            continue
+        if line.startswith("+") and not line.startswith("+++"):
+            current.append(("+", line[1:]))
+        elif line.startswith("-") and not line.startswith("---"):
+            current.append(("-", line[1:]))
+    for hunk in hunks:
+        added = [line for op, line in hunk if op == "+"]
+        removed = [line for op, line in hunk if op == "-"]
+        if added:
+            required = Counter(added)
+            present_resolved = all(resolved_counts[line] >= count for line, count in required.items())
+            present_head = all(head_counts[line] >= count for line, count in required.items())
+            if not (present_resolved or present_head):
+                return True
+        elif removed:
+            if all(resolved_counts[line] >= 1 and head_counts[line] >= 1 for line in removed):
+                return True
+    return False
 
 
 def _file_matches_ref(wt: str, path: str, ref: str) -> bool | None:

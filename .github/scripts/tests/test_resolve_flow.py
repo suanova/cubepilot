@@ -44,7 +44,7 @@ for path in pathlib.Path('.').rglob('*'):
     except Exception:
         continue
     if '<<<<<<<' in text:
-        path.write_text('line1\\nresolved\\nline3\\n')
+        path.write_text('line1\\nsource\\nline3\\n')
 print(json.dumps({{"type": "result", "structured_output": {{"status": "success", "summary": "resolved fake"}}}}))
 """)
         os.chmod(self.agent, os.stat(self.agent).st_mode | stat.S_IEXEC)
@@ -75,7 +75,7 @@ print(json.dumps({{"type": "result", "structured_output": {{"status": "success",
             self.assertEqual(state, "resolved")
             self.assertEqual(resolved, ["file.txt"])
             with open(os.path.join(wt, "file.txt"), encoding="utf-8") as fh:
-                self.assertIn("resolved", fh.read())
+                self.assertIn("source", fh.read())
             message = gitutil.commit_message(wt, "HEAD")
             self.assertIn(f"(cherry picked from commit {self.source_sha})", message)
             self.assertIn("Assisted-by: Claude Code", message)

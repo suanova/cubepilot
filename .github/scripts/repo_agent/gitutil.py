@@ -21,11 +21,14 @@ SECRET_PATTERNS = [
     re.compile(r"\bsk-[A-Za-z0-9_\-]{20,}\b"),
     re.compile(
         r"(?i:api[_-]?key|secret|token|password)[ \t]*[:=][ \t]*['\"]"
-        r"(?=[A-Za-z0-9_\-]*[a-z])[A-Za-z0-9_\-]{24,}['\"]"
+        r"(?=[A-Za-z0-9_\-]*[a-z0-9])[A-Za-z0-9_\-]{24,}['\"]"
     ),
 ]
 SECRET_MULTILINE_PATTERNS = [
-    re.compile(r"(?i)(?:api[_-]?key|secret|token|password)[ \t]*:[ \t]*\n[ \t]*['\"][A-Za-z0-9_\-]{24,}['\"]"),
+    re.compile(
+        r"(?i:api[_-]?key|secret|token|password)[ \t]*:[ \t]*\n[ \t]*['\"]"
+        r"(?=[A-Za-z0-9_\-]*[a-z0-9])[A-Za-z0-9_\-]{24,}['\"]"
+    ),
 ]
 
 
