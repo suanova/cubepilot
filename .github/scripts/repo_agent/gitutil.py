@@ -17,19 +17,21 @@ _KEY_CORE = (
     r"(?:api[_-]?keys?|secret[_-]?keys?|private[_-]?keys?|signing[_-]?keys?"
     r"|secrets?|tokens?|passwords?|passwds?)"
 )
-_KEY_SUFFIX = r"(?:[._/\-][A-Za-z0-9_\-]+)*"
+_KEY_SUFFIX = r"(?:[._/\-][A-Za-z0-9_]{1,32}){0,4}"
 _KEY_FULL = _KEY_CORE + _KEY_SUFFIX
-_KEY_NAMES = r"(?<![A-Za-z0-9_\-])[A-Za-z0-9_\-]*" + _KEY_FULL
+_KEY_NAMES = r"(?<![A-Za-z0-9_\-])[A-Za-z0-9_\-]{0,64}" + _KEY_FULL
 HIGH_CONFIDENCE_PATTERNS = [
     re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"),
     re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----"),
     re.compile(r"AKIA[0-9A-Z]{16}"),
     re.compile(r"\bsk-[A-Za-z0-9_\-]{20,}\b"),
-    re.compile(r"(?i:authorization[ \t]*:[ \t]*bearer[ \t]+[A-Za-z0-9._~+/=-]{20,})"),
+    re.compile(
+        r"""(?i:["']?authorization["']?[ \t]*[:=][ \t]*["']?bearer[ \t]+[A-Za-z0-9._~+/=-]{20,}["']?)"""
+    ),
 ]
 _KEY_PREFIX = r"(?i:[\"']?(?:" + _KEY_NAMES + r")[\"']?)[ \t]*[:=][ \t]*"
-_VALUE_TOKEN = r"[A-Za-z0-9_\-+/=.~%]"
+_VALUE_TOKEN = r"[A-Za-z0-9_\-+/=.~%@:]"
 GENERIC_SECRET_PATTERNS = [
     re.compile(_KEY_PREFIX + r'"(?:[^"\\\n]|\\.){24,}"'),
     re.compile(_KEY_PREFIX + r"'(?:[^'\\\n]|\\.){24,}'"),
@@ -47,7 +49,7 @@ SECRET_MULTILINE_PATTERNS = [
     ),
 ]
 _YAML_KEY_RE = re.compile(
-    r"""(?i)^[ \t]*(?:-[ \t]+)?["']?[A-Za-z0-9_./\-]*""" + _KEY_FULL + r"""["']?[ \t]*:"""
+    r"""(?i)^[ \t]*(?:-[ \t]+)?["']?[A-Za-z0-9_./\-]{0,64}""" + _KEY_FULL + r"""["']?[ \t]*:"""
 )
 _KEY_ASSIGN_RE = re.compile(r"""(?i:[\"']?(?:""" + _KEY_NAMES + r""")[\"']?)[ \t]*[:=][ \t]*""")
 _TQ_D = chr(34) * 3
@@ -212,14 +214,39 @@ def snapshot_git_pointer(wt: str) -> bytes | None:
         return None
     gitdir = _worktree_gitdir(wt)
     if gitdir:
-        for name in ("HEAD", "config", "index", "packed-refs"):
-            full = os.path.join(gitdir, name)
-            if os.path.isfile(full):
-                try:
-                    with open(full, "rb") as fh:
-                        digest.update(name.encode() + b"\0" + fh.read())
-                except OSError:
-                    pass
+        dirs = [gitdir]
+        commondir_file = os.path.join(gitdir, "commondir")
+        if os.path.isfile(commondir_file):
+            try:
+                with open(commondir_file, "rb") as fh:
+                    raw = fh.read()
+                digest.update(b"commondir\0" + raw)
+                common = raw.decode("utf-8", "ignore").strip()
+                if not os.path.isabs(common):
+                    common = os.path.normpath(os.path.join(gitdir, common))
+                dirs.append(common)
+            except OSError:
+                pass
+        for base in dirs:
+            for name in ("HEAD", "config", "index", "packed-refs"):
+                full = os.path.join(base, name)
+                if os.path.isfile(full):
+                    try:
+                        with open(full, "rb") as fh:
+                            digest.update(full.encode() + b"\0" + fh.read())
+                    except OSError:
+                        pass
+        for base in dirs:
+            refs_dir = os.path.join(base, "refs")
+            if os.path.isdir(refs_dir):
+                for root, _dirs, files in os.walk(refs_dir):
+                    for name in sorted(files):
+                        full = os.path.join(root, name)
+                        try:
+                            with open(full, "rb") as fh:
+                                digest.update(full.encode() + b"\0" + fh.read())
+                        except OSError:
+                            pass
     return digest.digest()
 
 
@@ -668,7 +695,9 @@ def _is_inside_quotes(line: str, pos: int) -> bool:
                 quote = None
         elif ch == "#" and (idx == 0 or line[idx - 1] in " \t"):
             return False
-        elif ch in ('"', "'"):
+        elif ch in ('"', "'") and (
+            idx == 0 or line[idx - 1] in " \t:=,[{("
+        ):
             quote = ch
         idx += 1
     return quote is not None
@@ -677,13 +706,25 @@ def _is_inside_quotes(line: str, pos: int) -> bool:
 def _redact_line_secrets(line: str) -> str:
     newline = line[len(line.rstrip("\r\n")):]
     for match in _KEY_ASSIGN_RE.finditer(line):
-        if _is_inside_quotes(line, match.end()):
-            continue
         rest = _strip_yaml_prefix(line[match.end():].strip())
         if not rest:
             continue
-        if re.search(r"""["'][^"'\n]{24,}["']|[A-Za-z0-9_\-+/=.~%]{24,}""", rest):
-            return line[: match.start()] + "[REDACTED]" + newline
+        quote_delim = next((d for d in (_TQ_D, _TQ_S, '"', "'") if rest.startswith(d)), "")
+        if quote_delim:
+            _, value = _scan_quoted(rest, quote_delim)
+            if len(value) >= 24 or re.search(r"""["'][^"'\n]{24,}["']""", rest):
+                return line[: match.start()] + "[REDACTED]" + newline
+            # Check later literals on the same line (e.g. "x" + "long-secret").
+            if re.search(r"""["'][^"'\n]{24,}["']""", rest):
+                return line[: match.start()] + "[REDACTED]" + newline
+            continue
+        candidate = rest.lstrip("([{")
+        token_match = re.match(_VALUE_TOKEN + r"{1,}", candidate)
+        if token_match:
+            token = token_match.group(0)
+            after = candidate[len(token):]
+            if len(token) >= 24 and not after.startswith("("):
+                return line[: match.start()] + "[REDACTED]" + newline
     return line
 
 
