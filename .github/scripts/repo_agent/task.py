@@ -448,7 +448,7 @@ def main() -> int:
         allowed = allowed_lines_for_files(wt, files, [base_for_diff, *incoming_refs])
         if diff_has_conflict_markers(wt, base_for_diff, allowed):
             raise TaskError("generated diff contains conflict markers")
-        diff_text = git(wt, "diff", "--unified=0", f"{base_for_diff}...HEAD").stdout
+        diff_text = git(wt, "diff", "--text", "--unified=0", f"{base_for_diff}...HEAD").stdout
         hits = scan_secrets(diff_text, allowed) or scan_commit_history_secrets(wt, base_for_diff)
         if hits:
             raise TaskError("possible secret detected in generated changes; refusing to push")

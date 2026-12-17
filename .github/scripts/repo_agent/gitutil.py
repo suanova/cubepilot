@@ -228,7 +228,7 @@ def snapshot_git_pointer(wt: str) -> bytes | None:
             except OSError:
                 pass
         for base in dirs:
-            for name in ("HEAD", "config", "index", "packed-refs"):
+            for name in ("HEAD", "config", "config.worktree", "index", "packed-refs"):
                 full = os.path.join(base, name)
                 if os.path.isfile(full):
                     try:
@@ -237,16 +237,17 @@ def snapshot_git_pointer(wt: str) -> bytes | None:
                     except OSError:
                         pass
         for base in dirs:
-            refs_dir = os.path.join(base, "refs")
-            if os.path.isdir(refs_dir):
-                for root, _dirs, files in os.walk(refs_dir):
-                    for name in sorted(files):
-                        full = os.path.join(root, name)
-                        try:
-                            with open(full, "rb") as fh:
-                                digest.update(full.encode() + b"\0" + fh.read())
-                        except OSError:
-                            pass
+            for subdir in ("refs", "info", "hooks"):
+                tree_dir = os.path.join(base, subdir)
+                if os.path.isdir(tree_dir):
+                    for root, _dirs, files in os.walk(tree_dir):
+                        for name in sorted(files):
+                            full = os.path.join(root, name)
+                            try:
+                                with open(full, "rb") as fh:
+                                    digest.update(full.encode() + b"\0" + fh.read())
+                            except OSError:
+                                pass
     return digest.digest()
 
 
@@ -714,9 +715,6 @@ def _redact_line_secrets(line: str) -> str:
             _, value = _scan_quoted(rest, quote_delim)
             if len(value) >= 24 or re.search(r"""["'][^"'\n]{24,}["']""", rest):
                 return line[: match.start()] + "[REDACTED]" + newline
-            # Check later literals on the same line (e.g. "x" + "long-secret").
-            if re.search(r"""["'][^"'\n]{24,}["']""", rest):
-                return line[: match.start()] + "[REDACTED]" + newline
             continue
         candidate = rest.lstrip("([{")
         token_match = re.match(_VALUE_TOKEN + r"{1,}", candidate)
@@ -920,7 +918,7 @@ def scan_commit_history_secrets(wt: str, base_ref: str) -> list[str]:
     commits = rev_list(wt, f"{base_ref}..HEAD")
     hits: list[str] = []
     for sha in commits:
-        diff = git(wt, "show", "--format=", "--unified=0", sha, check=False).stdout
+        diff = git(wt, "show", "--format=", "--text", "--unified=0", sha, check=False).stdout
         for hit in scan_secrets(diff):
             if hit not in hits:
                 hits.append(hit)

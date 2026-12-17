@@ -380,7 +380,7 @@ def _attempt(
             return False, "conflict markers remain in the generated changes", "", "", []
         if diff_has_conflict_markers(wt, base, allowed):
             return False, "conflict markers remain in the diff", "", "", []
-        diff_text = git(wt, "diff", "--unified=0", f"{base}...HEAD").stdout
+        diff_text = git(wt, "diff", "--text", "--unified=0", f"{base}...HEAD").stdout
         if scan_secrets(diff_text, allowed) or scan_commit_history_secrets(wt, base):
             return False, "possible secret detected in generated changes; refusing to push", "", "", []
         if scan_secret_warnings(diff_text, allowed):
