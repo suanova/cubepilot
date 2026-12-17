@@ -49,32 +49,42 @@ class ValidationTests(GitTestBase):
         self.assertTrue(gitutil.scan_secrets(f"diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1 @@\n+token = {fake_gh}\n"))
         fake_key_header = "-----BEGIN " + "RSA PRIVATE KEY-----"
         self.assertTrue(gitutil.scan_secrets(f"diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1 @@\n+{fake_key_header}\n"))
-        self.assertTrue(gitutil.scan_secrets('diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1 @@\n+api_key = "' + "a" * 30 + '"\n'))
         self.assertFalse(gitutil.scan_secrets("diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1 @@\n+normal code line\n+return value\n"))
         self.assertFalse(gitutil.scan_secrets(f"diff --git a/f b/f\n+++ b/f\n@@ -1 +0,0 @@\n-token = {fake_gh}\n"))
         self.assertTrue(gitutil.scan_secrets(f'diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1 @@\n++++token = "{fake_sk}"\n'))
-        generic_line = 'api_key = "' + "abcdefghijklmnopqrstuvwxyz123456" + '"'
-        diff = f"diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1 @@\n+{generic_line}\n"
-        self.assertEqual(gitutil.scan_secrets(diff, {"f": {generic_line}}), [])
         high_conf_diff = f"diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1 @@\n+{fake_gh}\n"
         self.assertTrue(gitutil.scan_secrets(high_conf_diff, {"f": {fake_gh}}))
-        self.assertTrue(gitutil.scan_secrets("diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1,2 @@\n+password:\n+  \"" + "a" * 30 + "\""))
-        self.assertFalse(
-            gitutil.scan_secrets(
-                'diff --git a/render_test.go b/render_test.go\n+++ b/render_test.go\n'
-                '@@ -0,0 +1 @@\n+APIKey: "CUBEPILOT_LLM_DEEPSEEK_V4_FLASH"\n'
+
+    def test_scan_secret_warnings(self):
+        def diff(line):
+            return f"diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1 @@\n+{line}\n"
+
+        self.assertTrue(gitutil.scan_secret_warnings(diff('api_key = "' + "a" * 30 + '"')))
+        generic_line = 'api_key = "' + "abcdefghijklmnopqrstuvwxyz123456" + '"'
+        self.assertEqual(gitutil.scan_secret_warnings(diff(generic_line), {"f": {generic_line}}), [])
+        self.assertTrue(gitutil.scan_secret_warnings(diff("password = 123456789012345678901234")))
+        self.assertTrue(gitutil.scan_secret_warnings(diff("token = abcdefghijklmnopqrstuvwxyz")))
+        self.assertTrue(gitutil.scan_secret_warnings(diff('"api_key": "abcdefghijklmnopqrstuvwxyz123456"')))
+        self.assertTrue(gitutil.scan_secret_warnings(diff("PASSWORD=abcdefghijklmnopqrstuvwxyz123456")))
+        self.assertTrue(gitutil.scan_secret_warnings(diff('secret_key = "abcdefghijklmnopqrstuvwxyz123456"')))
+        self.assertFalse(gitutil.scan_secret_warnings(diff("token = get_session_token_for_user(request)")))
+        self.assertFalse(gitutil.scan_secret_warnings(diff("token = getSessionTokenV2ForUser + fallback")))
+        self.assertTrue(
+            gitutil.scan_secret_warnings(
+                "diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1,2 @@\n+password:\n+  \"" + "a" * 30 + "\""
             )
         )
         self.assertTrue(
-            gitutil.scan_secrets(
-                'diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1 @@\n+secret_key = "abcdefghijklmnopqrstuvwxyz123456"\n'
+            gitutil.scan_secret_warnings(
+                "diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1,2 @@\n+password:\n+  abcdefghijklmnopqrstuvwxyz123456"
             )
         )
-        self.assertFalse(
-            gitutil.scan_secrets(
-                'diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1 @@\n+token = get_session_token_for_user(request)\n'
-            )
+        allowed = {"  password:", '    "abcdefghijklmnopqrstuvwxyz123456"'}
+        diff_allowed = (
+            "diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1,2 @@\n"
+            "+  password:\n+    \"abcdefghijklmnopqrstuvwxyz123456\""
         )
+        self.assertEqual(gitutil.scan_secret_warnings(diff_allowed, {"f": allowed}), [])
 
     def test_diff_has_conflict_markers(self):
         self.write("file.txt", "line1\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> abc\nline3\n")

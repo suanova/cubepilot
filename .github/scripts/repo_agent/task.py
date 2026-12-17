@@ -31,6 +31,7 @@ from .gitutil import (
     redact_secrets,
     resolve_ref,
     rev_list,
+    scan_secret_warnings,
     scan_secrets,
     snapshot_git_pointer,
     split_z,
@@ -444,6 +445,10 @@ def main() -> int:
         hits = scan_secrets(diff_text, allowed)
         if hits:
             raise TaskError("possible secret detected in generated changes; refusing to push")
+        if scan_secret_warnings(diff_text, allowed):
+            summary_text = (
+                f"{summary_text} (warning: possible hardcoded credential patterns; review carefully)"
+            ).strip()
         if verify_command and not already_verified:
             remaining = task_deadline - time.monotonic()
             if remaining < 30:

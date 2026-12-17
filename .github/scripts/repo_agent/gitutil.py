@@ -21,23 +21,22 @@ HIGH_CONFIDENCE_PATTERNS = [
     re.compile(r"AKIA[0-9A-Z]{16}"),
     re.compile(r"\bsk-[A-Za-z0-9_\-]{20,}\b"),
 ]
+_VALUE_CHARS = r"[A-Za-z0-9_\-+/=.]"
 GENERIC_SECRET_PATTERNS = [
     re.compile(
-        r"""(?i:["']?(?:""" + _KEY_NAMES + r""")["']?)[ \t]*[:=][ \t]*["'][A-Za-z0-9_\-]{24,}["']"""
+        r"""(?i:["']?(?:""" + _KEY_NAMES + r""")["']?)[ \t]*[:=][ \t]*["']""" + _VALUE_CHARS + r"""{24,}["']"""
     ),
     re.compile(
-        r"""(?i:["']?(?:""" + _KEY_NAMES + r""")["']?)[ \t]*[:=][ \t]*(?=[A-Za-z0-9_\-]*\d)(?=[A-Za-z0-9_\-]*[A-Za-z])[A-Za-z0-9_\-]{24,}(?![A-Za-z0-9_\-]|\()"""
+        r"""(?i:["']?(?:""" + _KEY_NAMES + r""")["']?)[ \t]*[:=][ \t]*""" + _VALUE_CHARS + r"""{24,}[ \t]*(?:[,;]?[ \t]*(?:#.*)?$)"""
     ),
 ]
 SECRET_PATTERNS = HIGH_CONFIDENCE_PATTERNS + GENERIC_SECRET_PATTERNS
 SECRET_MULTILINE_PATTERNS = [
     re.compile(
-        r"""(?i:["']?(?:""" + _KEY_NAMES + r""")["']?)[ \t]*:[ \t]*\n[ \t]*["'][A-Za-z0-9_\-]{24,}["']"""
+        r"""(?i:["']?(?:""" + _KEY_NAMES + r""")["']?)[ \t]*:[ \t]*\n[ \t]*["']?""" + _VALUE_CHARS + r"""{24,}["']?[ \t]*$""",
+        re.MULTILINE,
     ),
 ]
-_TEST_PATH_RE = re.compile(
-    r"(?:^|/)(?:tests?|testdata|__tests__)/|(?:^|/)[^/]*_test\.(?:go|py)$|\.test\.(?:js|ts|tsx)$"
-)
 
 
 class GitError(RuntimeError):
@@ -319,7 +318,9 @@ def allowed_lines_for_files(wt: str, files: list[str], refs: list[str]) -> dict[
     return allowed
 
 
-def scan_secrets(diff_text: str, allowed_lines: dict[str, set[str]] | None = None) -> list[str]:
+def _added_lines_by_file(
+    diff_text: str, allowed_lines: dict[str, set[str]] | None = None
+) -> dict[str, list[tuple[str, bool]]]:
     import ast
 
     added_by_file: dict[str, list[tuple[str, bool]]] = {}
@@ -353,26 +354,39 @@ def scan_secrets(diff_text: str, allowed_lines: dict[str, set[str]] | None = Non
         allowed = allowed_lines.get(current_file, set()) if allowed_lines is not None else set()
         is_allowed = allowed_lines is not None and content in allowed
         added_by_file.setdefault(current_file, []).append((content, is_allowed))
-    hits = []
+    return added_by_file
+
+
+def scan_secrets(diff_text: str, allowed_lines: dict[str, set[str]] | None = None) -> list[str]:
+    added_by_file = _added_lines_by_file(diff_text, allowed_lines)
     all_lines = [line for lines in added_by_file.values() for line, _ in lines]
+    hits = []
     for pattern in HIGH_CONFIDENCE_PATTERNS:
         if any(pattern.search(line) for line in all_lines):
             hits.append(pattern.pattern)
-    for path, lines in added_by_file.items():
-        if _TEST_PATH_RE.search(path):
-            continue
+    return hits
+
+
+def scan_secret_warnings(
+    diff_text: str, allowed_lines: dict[str, set[str]] | None = None
+) -> list[str]:
+    added_by_file = _added_lines_by_file(diff_text, allowed_lines)
+    hits: list[str] = []
+    for lines in added_by_file.values():
         untrusted = [line for line, is_allowed in lines if not is_allowed]
         for pattern in GENERIC_SECRET_PATTERNS:
             if any(pattern.search(line) for line in untrusted):
                 hits.append(pattern.pattern)
-        allowed_set = {line for line, is_allowed in lines if is_allowed}
+        allowed_flags = [is_allowed for _, is_allowed in lines]
         chunk = "\n".join(line for line, _ in lines)
         for pattern in SECRET_MULTILINE_PATTERNS:
             for match in pattern.finditer(chunk):
-                matched_lines = match.group(0).splitlines()
-                if any(line not in allowed_set for line in matched_lines):
-                    hits.append(pattern.pattern)
-                    break
+                start_line = chunk.count("\n", 0, match.start())
+                end_line = chunk.count("\n", 0, max(match.start(), match.end() - 1))
+                if all(allowed_flags[i] for i in range(start_line, end_line + 1)):
+                    continue
+                hits.append(pattern.pattern)
+                break
     return hits
 
 

@@ -37,6 +37,7 @@ from .gitutil import (
     redact_secrets,
     resolve_ref,
     rev_list,
+    scan_secret_warnings,
     scan_secrets,
     snapshot_git_pointer,
     split_z,
@@ -381,6 +382,10 @@ def _attempt(
         allowed = allowed_lines_for_files(wt, files, [base, *shas])
         if scan_secrets(diff_text, allowed):
             return False, "possible secret detected in generated changes; refusing to push", "", "", []
+        if scan_secret_warnings(diff_text, allowed):
+            summaries.append(
+                "warning: possible hardcoded credential patterns detected; review carefully"
+            )
         if token:
             try:
                 fetch_branch(workspace, repo, token, target)
