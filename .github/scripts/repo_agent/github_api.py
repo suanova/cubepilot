@@ -103,6 +103,17 @@ class GitHub:
     def get_commit_pulls(self, sha: str):
         return self.request("GET", f"/repos/{self.repo}/commits/{sha}/pulls") or []
 
+    def list_check_runs(self, ref: str):
+        data = self.request(
+            "GET", f"/repos/{self.repo}/commits/{ref}/check-runs?per_page=50", quiet_404=True
+        )
+        return (data or {}).get("check_runs", [])
+
+    def list_check_annotations(self, check_run_id: int):
+        return self._paginate(
+            f"/repos/{self.repo}/check-runs/{check_run_id}/annotations", per_page=50, max_pages=2
+        )
+
     def find_pulls_for_branch(self, branch: str):
         owner = self.repo.split("/", 1)[0]
         q = urllib.parse.urlencode({"state": "all", "head": f"{owner}:{branch}", "per_page": 10})

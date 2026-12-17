@@ -55,7 +55,7 @@ def _parse_instruction(after: str, label: str) -> str:
             raise CommandError("unexpected text after the closing quote")
     else:
         instruction = after.strip()
-    if not instruction:
+    if not instruction.strip():
         raise CommandError(f"expected an instruction after {label}")
     if len(instruction) > MAX_INSTRUCTION_CHARS:
         raise CommandError(f"instruction is too long (max {MAX_INSTRUCTION_CHARS} characters)")

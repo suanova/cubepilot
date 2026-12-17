@@ -132,8 +132,59 @@ def _source_markdown(api: GitHub, number: int, is_pr: bool, issue: dict, pr: dic
                 lines.extend(f"- {name}" for name in names[:200])
                 if len(names) > 200:
                     lines.append(f"- ... and {len(names) - 200} more")
+            patch_budget = 40000
+            patches = []
+            for item in files:
+                patch = item.get("patch") or ""
+                if not patch or patch_budget <= 0:
+                    continue
+                piece = patch[:patch_budget]
+                patches.append(f"--- {item.get('filename', '')}\n{piece}")
+                patch_budget -= len(piece)
+            if patches:
+                lines.append("PR diff patches (truncated):")
+                lines.extend(patches)
         except GitHubError as exc:
             lines.append(f"(could not list PR files: {exc})")
+        head_sha = (pr.get("head") or {}).get("sha")
+        if head_sha:
+            try:
+                runs = api.list_check_runs(head_sha)
+                if runs:
+                    lines.append("CI check runs on the PR head (truncated):")
+                    budget = 8000
+                    for run in runs[:20]:
+                        summary = (
+                            f"- {run.get('name')}: status={run.get('status')} "
+                            f"conclusion={run.get('conclusion')}"
+                        )
+                        output = run.get("output") or {}
+                        title = output.get("title") or ""
+                        text = (output.get("summary") or "")[:1000]
+                        snippet = " | ".join(x for x in (title, text) if x)
+                        if snippet:
+                            summary += f" :: {snippet}"
+                        if budget > 0:
+                            lines.append(summary[:budget])
+                            budget -= len(summary)
+                        run_id = run.get("id")
+                        if run.get("conclusion") not in (None, "success") and run_id and budget > 0:
+                            try:
+                                annotations = api.list_check_annotations(int(run_id))
+                                for ann in annotations[:5]:
+                                    ann_text = (
+                                        f"  annotation [{ann.get('annotation_level')}] "
+                                        f"{ann.get('path')}:{ann.get('start_line')} "
+                                        f"{ann.get('message')}"
+                                    )
+                                    lines.append(ann_text[:budget])
+                                    budget -= len(ann_text)
+                            except GitHubError:
+                                pass
+                        if budget <= 0:
+                            break
+            except GitHubError as exc:
+                lines.append(f"(could not read CI check runs: {exc})")
     if commits:
         lines.append(f"Commits to cherry-pick: {' '.join(commits)}")
     body = issue.get("body") or ""
@@ -142,7 +193,7 @@ def _source_markdown(api: GitHub, number: int, is_pr: bool, issue: dict, pr: dic
     lines.append(body[:40000])
     if len(body) > 40000:
         lines.append("...(body truncated)")
-    return _clip("\n".join(lines), 60000)
+    return _clip("\n".join(lines), 100000)
 
 
 def _finish_cleanup(workspace: str, wt: str) -> None:

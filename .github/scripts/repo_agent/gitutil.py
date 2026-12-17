@@ -32,6 +32,7 @@ def _clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
         "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
         "HOME": os.environ.get("HOME", "/tmp"),
         "LANG": "C.UTF-8",
+        "GIT_TERMINAL_PROMPT": "0",
         "GIT_CONFIG_COUNT": "1",
         "GIT_CONFIG_KEY_0": "core.quotePath",
         "GIT_CONFIG_VALUE_0": "false",
@@ -229,33 +230,40 @@ def diff_has_conflict_markers(wt: str, base_ref: str) -> list[str]:
     return bad
 
 
-def _is_diff_header(line: str) -> bool:
-    return (
-        line.startswith("+++ b/")
-        or line.startswith('+++ "b/')
-        or line.startswith("+++ /dev/null")
-    )
 
-
-def allowed_lines_for_files(wt: str, files: list[str], refs: list[str]) -> set[str]:
-    allowed: set[str] = set()
+def allowed_lines_for_files(wt: str, files: list[str], refs: list[str]) -> dict[str, set[str]]:
+    allowed: dict[str, set[str]] = {}
     for ref in dict.fromkeys(refs):
         for path in files:
             proc = git(wt, "show", f"{ref}:{path}", check=False, binary=True)
             if proc.returncode != 0:
                 continue
             text = proc.stdout.decode("utf-8", "ignore")
-            allowed.update(line.rstrip("\r") for line in text.splitlines())
+            allowed.setdefault(path, set()).update(
+                line.rstrip("\r") for line in text.splitlines()
+            )
     return allowed
 
 
-def scan_secrets(diff_text: str, allowed_lines: set[str] | None = None) -> list[str]:
+def scan_secrets(diff_text: str, allowed_lines: dict[str, set[str]] | None = None) -> list[str]:
     added_lines = []
+    current_file = ""
+    in_hunk = False
     for line in diff_text.splitlines():
-        if not line.startswith("+") or _is_diff_header(line):
+        if line.startswith("diff --git "):
+            in_hunk = False
+            continue
+        if line.startswith("@@"):
+            in_hunk = True
+            continue
+        if not in_hunk:
+            if line.startswith("+++ b/"):
+                current_file = line[len("+++ b/") :].strip()
+            continue
+        if not line.startswith("+"):
             continue
         content = line[1:].rstrip("\r")
-        if allowed_lines is not None and content in allowed_lines:
+        if allowed_lines is not None and content in allowed_lines.get(current_file, set()):
             continue
         added_lines.append(content)
     added = "\n".join(added_lines)

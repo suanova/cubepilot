@@ -11,6 +11,7 @@ from .github_api import GitHub, GitHubError
 from .gitutil import (
     abort_cherry_pick,
     allowed_lines_for_files,
+    commit_already_applied,
     amend_with_assisted_by,
     branch_exists_remote,
     changed_files,
@@ -126,6 +127,8 @@ def _attempt(
             conflicting = unmerged_files(wt)
             if not conflicting:
                 if in_progress_operation(wt):
+                    if not commit_already_applied(wt, target_ref, sha):
+                        return False, f"empty cherry-pick for {sha} but the change is not in the target", "", "", []
                     if not _skip_or_abort(wt):
                         return False, f"could not skip/abort cherry-pick for {sha}", "", "", []
                     skipped_shas.add(sha)
@@ -246,6 +249,8 @@ def _attempt(
             )
             if cont.returncode != 0:
                 if staged_empty and not has_unmerged_entries(wt):
+                    if not commit_already_applied(wt, target_ref, sha):
+                        return False, f"conflict resolution for {sha} produced an empty change and dropped the incoming edit", "", "", []
                     skip = git(wt, *identity_args(), "cherry-pick", "--skip", check=False)
                     if skip.returncode == 0:
                         skipped_shas.add(sha)

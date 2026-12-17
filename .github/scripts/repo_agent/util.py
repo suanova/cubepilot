@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 
@@ -19,6 +20,7 @@ def run_verify_command(cwd: str, command: str, timeout: int = 900) -> tuple[bool
     if not command or not command.strip():
         return True, ""
     home = tempfile.mkdtemp(prefix="repo-agent-verify-")
+    orig_home = os.environ.get("HOME", "/tmp")
     env = {
         "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
         "HOME": home,
@@ -36,20 +38,30 @@ def run_verify_command(cwd: str, command: str, timeout: int = 900) -> tuple[bool
     ):
         if key in os.environ:
             env[key] = os.environ[key]
+    env.setdefault("GOPATH", os.path.join(orig_home, "go"))
+    env.setdefault("GOMODCACHE", os.path.join(env["GOPATH"], "pkg", "mod"))
+    env.setdefault("GOCACHE", os.path.join(orig_home, ".cache", "go-build"))
+    env.setdefault("NPM_CONFIG_CACHE", os.path.join(orig_home, ".npm"))
+    proc = subprocess.Popen(
+        ["sh", "-c", command],
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        start_new_session=True,
+    )
     try:
-        proc = subprocess.run(
-            ["sh", "-c", command],
-            cwd=cwd,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-        )
-        return proc.returncode == 0, tail(proc.stdout, 4000)
+        out, _ = proc.communicate(timeout=timeout)
+        return proc.returncode == 0, tail(out or "", 4000)
     except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.communicate()
         return False, f"verification command timed out after {timeout}s"
     finally:
         shutil.rmtree(home, ignore_errors=True)

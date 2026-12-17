@@ -138,7 +138,7 @@ How to act:
     orchestrator performs the cherry-pick and will request conflict resolution separately if needed.
   * If the target already contains the change, return status="answered" with a short explanation.
 - If something is ambiguous or missing, use needs_clarification instead of guessing.
-- Run local build/tests when practical and report them in verification.
+- The orchestrator runs any configured verification command after you finish.
 
 {SAFETY_RULES}
 {RESULT_RULES}"""

@@ -44,16 +44,14 @@ class ValidationTests(GitTestBase):
         self.assertFalse(gitutil.validate_branch_name("", self.repo))
 
     def test_scan_secrets(self):
-        self.assertTrue(gitutil.scan_secrets("+token = ghp_1234567890abcdefghijklmnopqrstuvwxyz"))
-        self.assertTrue(gitutil.scan_secrets("+-----BEGIN RSA PRIVATE KEY-----"))
-        self.assertTrue(gitutil.scan_secrets('+api_key = "' + "a" * 30 + '"'))
-        self.assertFalse(gitutil.scan_secrets("+normal code line\n+return value"))
-        self.assertFalse(gitutil.scan_secrets('-token = ghp_1234567890abcdefghijklmnopqrstuvwxyz'))
-        self.assertTrue(gitutil.scan_secrets('+++token = "sk-123456789012345678901234"'))
-        self.assertEqual(
-            gitutil.scan_secrets('+ghp_1234567890abcdefghijklmnopqrstuvwxyz', {"ghp_1234567890abcdefghijklmnopqrstuvwxyz"}),
-            [],
-        )
+        self.assertTrue(gitutil.scan_secrets("diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1 @@\n+token = ghp_1234567890abcdefghijklmnopqrstuvwxyz\n"))
+        self.assertTrue(gitutil.scan_secrets("diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1 @@\n+-----BEGIN RSA PRIVATE KEY-----\n"))
+        self.assertTrue(gitutil.scan_secrets('diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1 @@\n+api_key = "' + "a" * 30 + '"\n'))
+        self.assertFalse(gitutil.scan_secrets("diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1 @@\n+normal code line\n+return value\n"))
+        self.assertFalse(gitutil.scan_secrets("diff --git a/f b/f\n+++ b/f\n@@ -1 +0,0 @@\n-token = ghp_1234567890abcdefghijklmnopqrstuvwxyz\n"))
+        self.assertTrue(gitutil.scan_secrets('diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1 @@\n++++token = "sk-123456789012345678901234"\n'))
+        diff = "diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1 @@\n+ghp_1234567890abcdefghijklmnopqrstuvwxyz\n"
+        self.assertEqual(gitutil.scan_secrets(diff, {"f": {"ghp_1234567890abcdefghijklmnopqrstuvwxyz"}}), [])
 
     def test_diff_has_conflict_markers(self):
         self.write("file.txt", "line1\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> abc\nline3\n")

@@ -25,7 +25,6 @@ RESULT_SCHEMA = {
         "target_branch": {"type": "string"},
         "clarification": {"type": "string"},
         "resolved_files": {"type": "array", "items": {"type": "string"}},
-        "verification": {"type": "string"},
     },
     "required": ["status", "summary"],
 }
@@ -118,7 +117,7 @@ def validate_result(result: dict) -> dict:
         raise AgentError(f"agent returned invalid status: {status!r}")
     if not isinstance(result.get("summary"), str):
         raise AgentError("agent result is missing a summary")
-    for key in ("answer", "clarification", "pr_title", "pr_body", "target_branch", "verification"):
+    for key in ("answer", "clarification", "pr_title", "pr_body", "target_branch"):
         value = result.get(key)
         if value is not None and not isinstance(value, str):
             raise AgentError(f"agent result field {key!r} must be a string")
