@@ -39,6 +39,11 @@ def _encode_queue_marker(comment_id: int, targets: list[str], author: str) -> st
 
 
 def _decode_queue_markers(comments: list[dict]) -> list[dict]:
+    by_id: dict[int, dict] = {}
+    for comment in comments:
+        comment_id = comment.get("id")
+        if isinstance(comment_id, int):
+            by_id[comment_id] = comment
     entries: list[dict] = []
     for comment in comments:
         user = comment.get("user") or {}
@@ -56,11 +61,26 @@ def _decode_queue_markers(comments: list[dict]) -> list[dict]:
             target_list = data.get("targets")
             if not isinstance(target_list, list) or not all(isinstance(t, str) for t in target_list):
                 continue
+            author = str(data.get("author", ""))
+            # Trust a marker only if the referenced user comment is an actual matching /cherrypick.
+            source_id = data.get("comment_id")
+            source = by_id.get(source_id) if isinstance(source_id, int) else None
+            if source is None:
+                continue
+            source_user = source.get("user") or {}
+            if source_user.get("type") == "Bot" or source_user.get("login") != author:
+                continue
+            try:
+                command = parse_comment(source.get("body", ""))
+            except CommandError:
+                continue
+            if command is None or command.kind != "cherrypick" or command.targets != target_list:
+                continue
             entries.append(
                 {
-                    "comment_id": data.get("comment_id"),
+                    "comment_id": source_id,
                     "targets": target_list,
-                    "author": str(data.get("author", "")),
+                    "author": author,
                     "marker_comment_id": comment.get("id"),
                     "marker_body": comment.get("body", ""),
                 }

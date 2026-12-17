@@ -177,7 +177,10 @@ jobs:
 
       # Consume queued request markers only after the cherry-pick job actually ran.
       - name: Mark queued requests processed
-        if: always() && github.event_name == 'pull_request_target'
+        if: >
+          always() && !cancelled() &&
+          github.event_name == 'pull_request_target' &&
+          (steps.backport.outcome == 'success' || steps.backport.outcome == 'failure')
         continue-on-error: true
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
