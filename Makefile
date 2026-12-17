@@ -139,7 +139,7 @@ lint:
 	$(HELM) lint $(CHART_DIR)
 	$(HELM) template $(HELM_RELEASE) $(CHART_DIR) -n $(NAMESPACE) > /dev/null
 
-## Install/upgrade the release (secrets must exist; see scripts/setup.sh).
+## Install/upgrade the release (conflict-test target edit).
 ## The chart's crds/ dir is applied first: Helm installs it on a first install
 ## only, and `helm upgrade` never applies it, so upgrading an existing release
 ## would otherwise run the new binaries against the old schema -- the API
