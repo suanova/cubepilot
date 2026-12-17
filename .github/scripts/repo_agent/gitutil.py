@@ -13,10 +13,8 @@ BOT_NAME = "github-actions[bot]"
 BOT_EMAIL = "github-actions[bot]@users.noreply.github.com"
 ASSISTED_BY = "Assisted-by: Claude Code"
 
-_KEY_NAMES = (
-    r"(?:[A-Za-z0-9_-]+[_-])?"
-    r"(?:api[_-]?key|secret[_-]?key|private[_-]?key|signing[_-]?key|secret|token|password|passwd)"
-)
+_KEY_CORE = r"(?:api[_-]?key|secret[_-]?key|private[_-]?key|signing[_-]?key|secret|token|password|passwd)"
+_KEY_NAMES = r"(?<![A-Za-z0-9_\-])[A-Za-z0-9_\-]{0,12}" + _KEY_CORE
 HIGH_CONFIDENCE_PATTERNS = [
     re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"),
     re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
@@ -24,7 +22,7 @@ HIGH_CONFIDENCE_PATTERNS = [
     re.compile(r"AKIA[0-9A-Z]{16}"),
     re.compile(r"\bsk-[A-Za-z0-9_\-]{20,}\b"),
 ]
-_KEY_PREFIX = r"""(?i:["']?(?:""" + _KEY_NAMES + r""")["']?)[ \t]*[:=][ \t]*"""
+_KEY_PREFIX = r"(?i:[\"']?(?:" + _KEY_NAMES + r")[\"']?)[ \t]*[:=][ \t]*"
 _VALUE_TOKEN = r"[A-Za-z0-9_\-+/=.~%]"
 GENERIC_SECRET_PATTERNS = [
     re.compile(_KEY_PREFIX + r'"(?:[^"\\\n]|\\.){24,}"'),
@@ -34,23 +32,21 @@ GENERIC_SECRET_PATTERNS = [
 SECRET_PATTERNS = HIGH_CONFIDENCE_PATTERNS + GENERIC_SECRET_PATTERNS
 SECRET_MULTILINE_PATTERNS = [
     re.compile(
-        r"""(?i:["']?(?:""" + _KEY_NAMES + r""")["']?)[ \t]*:[ \t]*(?:[|>](?:[-+]?[0-9]?|[0-9][-+]?)[ \t]*(?:#.*)?)?(?:\n[ \t]*(?:#.*)?)*\n"""
+        r"""(?i:["']?(?:""" + _KEY_NAMES + r""")["']?)[ \t]*:[ \t]*"""
+        r"""(?:[|>](?:[-+]?[0-9]?|[0-9][-+]?)[ \t]*(?:#.*)?)?(?:\n[ \t]*(?:#.*)?)*\n"""
         r"""[ \t]*(?:["'][^"'\n]{24,}["']|"""
         + _VALUE_TOKEN
         + r"""{24,}[ \t]*(?:[,;]?[ \t]*(?:#.*)?)?$)""",
         re.MULTILINE,
     ),
 ]
-_PEM_BLOCK_RE = re.compile(
+_YAML_KEY_RE = re.compile(
+    r"""(?i)^[ \t]*(?:-[ \t]+)?["']?[A-Za-z0-9_\-]{0,12}""" + _KEY_CORE + r"""["']?[ \t]*:"""
+)
+_KEY_ASSIGN_RE = re.compile(r"""(?i:[\"']?(?:""" + _KEY_NAMES + r""")[\"']?)[ \t]*[:=][ \t]*""")
+_PEM_COMPLETE_RE = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----.*?-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----",
     re.DOTALL,
-)
-_PEM_OPEN_RE = re.compile(
-    r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----.*",
-    re.DOTALL,
-)
-_KEY_ASSIGN_RE = re.compile(
-    r"""(?i:["']?(?:""" + _KEY_NAMES + r""")["']?)[ \t]*[:=][ \t]*"""
 )
 
 
@@ -433,79 +429,89 @@ def add_assisted_by_to_range(wt: str, base_ref: str) -> None:
             pass
 
 
-_YAML_BLOCK_KEY_RE = re.compile(
-    r"""(?i)^[ \t]*(?:-[ \t]+)?["']?(?:"""
-    + _KEY_NAMES
-    + r""")["']?[ \t]*:[ \t]*[|>](?:[-+]?[0-9]?|[0-9][-+]?)[ \t]*(?:#.*)?$"""
-)
+def _redact_pem(text: str) -> str:
+    redacted = _PEM_COMPLETE_RE.sub("[REDACTED]", text)
+    lines = redacted.splitlines(keepends=True)
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if "-----BEGIN " in line and "PRIVATE KEY" in line:
+            header = re.search(r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----", line)
+            if not header:
+                out.append(line)
+                i += 1
+                continue
+            out.append(line[: header.start()] + "[REDACTED]" + line[header.end() :])
+            has_trailing_text = bool(line[header.end() :].strip())
+            i += 1
+            if has_trailing_text:
+                continue
+            while i < len(lines):
+                stripped = lines[i].strip()
+                newline = lines[i][len(lines[i].rstrip("\r\n")) :]
+                if stripped.startswith("-----END ") and "PRIVATE KEY" in stripped:
+                    out.append("[REDACTED]" + newline)
+                    i += 1
+                    break
+                if (
+                    stripped == ""
+                    or re.match(r"^[A-Za-z][A-Za-z0-9-]*: ", stripped)
+                    or re.match(r"^[A-Za-z0-9+/=]{8,}$", stripped)
+                ):
+                    out.append("[REDACTED]" + newline)
+                    i += 1
+                    continue
+                break
+            continue
+        out.append(line)
+        i += 1
+    return "".join(out)
+
+
+def _quote_unterminated(rest: str) -> bool:
+    if rest[:1] not in ('"', "'"):
+        return False
+    quote = rest[0]
+    idx = 1
+    escaped = False
+    while idx < len(rest):
+        ch = rest[idx]
+        if quote == '"' and escaped:
+            escaped = False
+        elif quote == '"' and ch == "\\":
+            escaped = True
+        elif ch == quote:
+            if quote == "'" and idx + 1 < len(rest) and rest[idx + 1] == "'":
+                idx += 2
+                continue
+            return False
+        idx += 1
+    return True
 
 
 def _redact_line_secrets(line: str) -> str:
-    result: list[str] = []
-    cursor = 0
-    for match in _KEY_ASSIGN_RE.finditer(line):
-        if match.start() < cursor:
-            continue
-        result.append(line[cursor : match.end()])
-        pos = match.end()
-        while pos < len(line) and line[pos] in " \t":
-            pos += 1
-        if pos >= len(line) or line[pos] in "\r\n":
-            cursor = match.end()
-            continue
-        quote = line[pos]
-        if quote in ('"', "'"):
-            idx = pos + 1
-            closing = None
-            if quote == '"':
-                escaped = False
-                while idx < len(line):
-                    ch = line[idx]
-                    if escaped:
-                        escaped = False
-                    elif ch == "\\":
-                        escaped = True
-                    elif ch == '"':
-                        closing = idx
-                        break
-                    idx += 1
-            else:
-                while idx < len(line):
-                    if line[idx] == "\\" and idx + 1 < len(line):
-                        idx += 2
-                        continue
-                    if line[idx] == "'":
-                        if idx + 1 < len(line) and line[idx + 1] == "'":
-                            idx += 2
-                            continue
-                        closing = idx
-                        break
-                    idx += 1
-            if closing is not None:
-                if closing - pos - 1 >= 24:
-                    result.append(quote + "[REDACTED]" + quote)
-                else:
-                    result.append(line[pos : closing + 1])
-                cursor = closing + 1
-                continue
-        token = re.match(_VALUE_TOKEN + r"{24,}", line[pos:])
-        if token:
-            end_pos = pos + len(token.group(0))
-            if end_pos < len(line) and line[end_pos] == "(":
-                result.append(line[pos:end_pos])
-                cursor = end_pos
-                continue
-            result.append("[REDACTED]")
-            cursor = end_pos
-            continue
-        cursor = match.end()
-    result.append(line[cursor:])
-    return "".join(result)
+    match = _KEY_ASSIGN_RE.search(line)
+    if not match:
+        return line
+    rest = line[match.end() :].strip()
+    if not rest:
+        return line
+    if rest.startswith("("):
+        return line
+    value = rest[1:] if rest[:1] in ('"', "'") else rest.split()[0]
+    if not rest[:1] in ('"', "'"):
+        if "(" in value:
+            return line
+        if len(value) < 24:
+            return line
+    indent = line[: len(line) - len(line.lstrip(" \t"))]
+    newline = line[len(line.rstrip("\r\n")) :]
+    return indent + "[REDACTED]" + newline
 
 
 def redact_secrets(text: str) -> str:
-    redacted = _PEM_BLOCK_RE.sub("[REDACTED]", text)
-    redacted = _PEM_OPEN_RE.sub("[REDACTED]", redacted)
+    redacted = _redact_pem(text)
     for pattern in HIGH_CONFIDENCE_PATTERNS:
         redacted = pattern.sub("[REDACTED]", redacted)
     lines = redacted.splitlines(keepends=True)
@@ -513,25 +519,38 @@ def redact_secrets(text: str) -> str:
     i = 0
     while i < len(lines):
         line = lines[i]
-        if _YAML_BLOCK_KEY_RE.match(line.rstrip("\r\n")):
-            out.append(_redact_line_secrets(line))
-            key_match = _KEY_ASSIGN_RE.search(line)
-            key_indent = key_match.start() if key_match else len(line) - len(line.lstrip(" \t"))
-            j = i + 1
-            while j < len(lines):
-                nxt = lines[j]
-                if nxt.strip() == "":
-                    out.append(nxt)
-                    j += 1
-                    continue
-                if len(nxt) - len(nxt.lstrip(" \t")) <= key_indent:
-                    break
-                indent = nxt[: len(nxt) - len(nxt.lstrip(" \t"))]
-                newline = nxt[len(nxt.rstrip("\r\n")) :]
+        stripped_line = line.rstrip("\r\n")
+        yaml_match = _YAML_KEY_RE.match(stripped_line)
+        if yaml_match:
+            rest = stripped_line[yaml_match.end() :].strip()
+            block_like = (
+                rest == ""
+                or rest.startswith(("|", ">"))
+                or _quote_unterminated(rest)
+                or rest.startswith("#")
+            )
+            if block_like:
+                indent = line[: len(line) - len(line.lstrip(" \t"))]
+                newline = line[len(stripped_line) :]
                 out.append(indent + "[REDACTED]" + newline)
-                j += 1
-            i = j
-            continue
+                key_col = len(indent) + (
+                    2 if stripped_line[len(indent) :].startswith("- ") else 0
+                )
+                j = i + 1
+                while j < len(lines):
+                    nxt = lines[j]
+                    if nxt.strip() == "":
+                        out.append(nxt)
+                        j += 1
+                        continue
+                    nxt_indent = len(nxt) - len(nxt.lstrip(" \t"))
+                    if nxt_indent <= key_col:
+                        break
+                    nxt_newline = nxt[len(nxt.rstrip("\r\n")) :]
+                    out.append(nxt[:nxt_indent] + "[REDACTED]" + nxt_newline)
+                    j += 1
+                i = j
+                continue
         out.append(_redact_line_secrets(line))
         i += 1
     return "".join(out)
