@@ -71,7 +71,7 @@ class PrepareTests(unittest.TestCase):
             issue.update(issue_overrides)
         event = {
             "issue": issue,
-            "comment": {"body": body, "user": {"login": "alice", "type": "User"}},
+            "comment": {"id": 99, "body": body, "user": {"login": "alice", "type": "User"}},
         }
         with open(self.event_path, "w", encoding="utf-8") as fh:
             json.dump(event, fh)
@@ -125,37 +125,33 @@ class PrepareTests(unittest.TestCase):
         self.assertEqual(self.run_prepare(gh), 0)
         self.assertEqual(self.outputs(), {})
         self.assertIn("queued", gh.comments[0])
+        self.assertIn("repo-agent-queue:", gh.comments[0])
 
     def test_merge_event_collects_queued_targets(self):
         pr = {
             "number": 7,
             "merged": True,
-            "merged_at": "2026-01-02T00:00:00Z",
             "base": {"ref": "main"},
             "head": {"ref": "feature"},
         }
         with open(self.event_path, "w", encoding="utf-8") as fh:
             json.dump({"action": "closed", "pull_request": pr}, fh)
+        alice_marker = prepare._encode_queue_marker(
+            11, ["release-2.0", "release-2.0", "main"], "alice"
+        )
+        bob_marker = prepare._encode_queue_marker(12, ["release-2.1"], "bob")
         issue_comments = [
             {
-                "user": {"login": "alice", "type": "User"},
-                "created_at": "2026-01-01T00:00:00Z",
-                "body": '/cherrypick "release-2.0" release-2.0',
+                "user": {"login": "github-actions[bot]", "type": "Bot"},
+                "body": f"Cherry-pick queued.\n\n{alice_marker}",
             },
             {
-                "user": {"login": "bob", "type": "User"},
-                "created_at": "2026-01-01T01:00:00Z",
-                "body": "/cherry-pick release-2.1",
+                "user": {"login": "github-actions[bot]", "type": "Bot"},
+                "body": f"Cherry-pick queued.\n\n{bob_marker}",
             },
             {
                 "user": {"login": "alice", "type": "User"},
-                "created_at": "2026-01-03T00:00:00Z",
                 "body": "/cherrypick release-2.2",
-            },
-            {
-                "user": {"login": "bot-user[bot]", "type": "Bot"},
-                "created_at": "2026-01-01T00:00:00Z",
-                "body": "/cherrypick release-2.3",
             },
         ]
         gh = FakeGitHub(permission={"alice": "write", "bob": "read"}, comments=issue_comments)
@@ -163,6 +159,30 @@ class PrepareTests(unittest.TestCase):
         out = self.outputs()
         self.assertEqual(out["command"], "cherrypick")
         self.assertEqual(out["targets"], "release-2.0")
+        self.assertTrue(any("release-2.1" in c for c in gh.comments))
+        self.assertTrue(any("cannot cherry-pick into main" in c for c in gh.comments))
+
+    def test_merge_event_transient_error_posts_and_fails(self):
+        pr = {
+            "number": 7,
+            "merged": True,
+            "base": {"ref": "main"},
+            "head": {"ref": "feature"},
+        }
+        with open(self.event_path, "w", encoding="utf-8") as fh:
+            json.dump({"action": "closed", "pull_request": pr}, fh)
+        marker = prepare._encode_queue_marker(11, ["release-2.0"], "alice")
+        gh = FakeGitHub(
+            permission={"alice": "write"},
+            comments=[{"user": {"login": "github-actions[bot]", "type": "Bot"}, "body": marker}],
+        )
+        with mock.patch.object(prepare, "GitHub", return_value=gh), mock.patch.object(
+            prepare, "branch_exists_remote", side_effect=RuntimeError("network down")
+        ):
+            rc = prepare.main()
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.outputs(), {})
+        self.assertTrue(any("could not run" in c for c in gh.comments))
 
     def test_unauthorized_silent(self):
         self.write_event("/cherrypick release-2.0")

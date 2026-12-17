@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import base64
-from datetime import datetime
 import json
 import os
+import re
 import sys
 
 from .commands import CHERRYPICK_COMMANDS, CommandError, parse_comment
@@ -26,8 +26,42 @@ def _write_outputs(values: dict[str, str]) -> None:
             fh.write(f"{key}={value}\n")
 
 
-def _parse_timestamp(value: str) -> datetime:
-    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+_QUEUE_MARKER_RE = re.compile(r"<!-- repo-agent-queue: ([A-Za-z0-9+/=]+) -->")
+_BOT_LOGINS = ("github-actions[bot]", "suanova-bot[bot]")
+
+
+def _encode_queue_marker(comment_id: int, targets: list[str], author: str) -> str:
+    payload = json.dumps(
+        {"comment_id": comment_id, "targets": targets, "author": author},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return f"<!-- repo-agent-queue: {base64.b64encode(payload).decode('ascii')} -->"
+
+
+def _decode_queue_markers(comments: list[dict]) -> list[dict]:
+    entries: list[dict] = []
+    for comment in comments:
+        user = comment.get("user") or {}
+        if user.get("type") != "Bot" or user.get("login") not in _BOT_LOGINS:
+            continue
+        for match in _QUEUE_MARKER_RE.finditer(comment.get("body", "")):
+            try:
+                data = json.loads(base64.b64decode(match.group(1)).decode("utf-8"))
+            except Exception:  # noqa: BLE001
+                continue
+            if not isinstance(data, dict):
+                continue
+            target_list = data.get("targets")
+            if not isinstance(target_list, list) or not all(isinstance(t, str) for t in target_list):
+                continue
+            entries.append(
+                {
+                    "comment_id": data.get("comment_id"),
+                    "targets": target_list,
+                    "author": str(data.get("author", "")),
+                }
+            )
+    return entries
 
 
 def _handle_merge_event(api: GitHub, repo: str, token: str, workspace: str, pr: dict) -> int:
@@ -38,46 +72,74 @@ def _handle_merge_event(api: GitHub, repo: str, token: str, workspace: str, pr: 
     if base != "main":
         return 0
     head = (pr.get("head") or {}).get("ref", "")
-    merged_at = pr.get("merged_at")
-    merged_ts = _parse_timestamp(merged_at) if merged_at else None
+    entries = _decode_queue_markers(api.list_issue_comments(number))
+    if not entries:
+        return 0
+
     targets: list[str] = []
+    skipped: list[str] = []
+    errors: list[str] = []
     permissions: dict[str, str] = {}
-    for comment in api.list_issue_comments(number):
-        user = comment.get("user") or {}
-        login = user.get("login", "")
-        if not login or user.get("type") == "Bot" or login.endswith("[bot]"):
+    for entry in entries:
+        author = entry["author"]
+        entry_targets = [str(t) for t in entry["targets"]]
+        if not author:
+            skipped.append(f"queued request #{entry['comment_id']}: missing author")
             continue
-        created_at = comment.get("created_at")
-        if merged_ts and created_at:
+        if author not in permissions:
             try:
-                if _parse_timestamp(created_at) >= merged_ts:
-                    continue
-            except ValueError:
+                permissions[author] = api.get_permission(author)
+            except GitHubError as exc:
+                errors.append(f"could not check permission for {author}: {exc}")
                 continue
-        if login not in permissions:
-            try:
-                permissions[login] = api.get_permission(login)
-            except GitHubError:
-                permissions[login] = "none"
-        if permissions[login] not in ("admin", "maintain", "write"):
+        if permissions[author] not in ("admin", "maintain", "write"):
+            skipped.append(
+                f"`{', '.join(entry_targets)}`: {author} no longer has write access"
+            )
             continue
-        try:
-            command = parse_comment(comment.get("body", ""))
-        except CommandError:
-            continue
-        if command is None or command.kind != "cherrypick":
-            continue
-        for target in command.targets:
-            if target in targets or target == "main" or target == head:
+        for target in entry_targets:
+            if target in targets:
+                continue
+            if target == "main":
+                skipped.append("`main`: cannot cherry-pick into main")
                 continue
             if not validate_branch_name(target, workspace):
+                skipped.append(f"`{target}`: invalid branch name")
+                continue
+            if target == head:
+                skipped.append(f"`{target}`: matches this PR's head branch")
                 continue
             try:
-                if not branch_exists_remote(repo, token, target):
-                    continue
-            except Exception:  # noqa: BLE001
+                exists = branch_exists_remote(repo, token, target)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"could not verify target branch `{target}`: {exc}")
+                continue
+            if not exists:
+                skipped.append(f"`{target}`: branch does not exist")
                 continue
             targets.append(target)
+
+    if errors:
+        message = (
+            "Cherry-pick queued request could not run: "
+            + "; ".join(errors)
+            + "\nRe-comment `/cherrypick <target>` after the PR is merged to retry."
+        )
+        print(message)
+        try:
+            api.post_comment(number, message)
+        except GitHubError as exc:
+            print(f"could not post queue error comment: {exc}", file=sys.stderr)
+        return 1
+    if skipped:
+        message = "Cherry-pick skipped for queued request:\n" + "\n".join(
+            f"- {item}" for item in skipped
+        )
+        print(message)
+        try:
+            api.post_comment(number, message)
+        except GitHubError as exc:
+            print(f"could not post queue skip comment: {exc}", file=sys.stderr)
     if not targets:
         return 0
     _write_outputs(
@@ -195,9 +257,12 @@ def main() -> int:
                 return 0
         if not pr.get("merged_at"):
             if pr.get("state") == "open":
+                marker = _encode_queue_marker(
+                    int(comment.get("id") or 0), command.targets, actor
+                )
                 message = (
                     f"Cherry-pick queued: will run after PR #{number} is merged "
-                    f"(targets: {', '.join(command.targets)})."
+                    f"(targets: {', '.join(command.targets)}).\n\n{marker}"
                 )
                 print(message)
                 try:
