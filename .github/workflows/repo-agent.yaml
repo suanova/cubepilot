@@ -108,9 +108,9 @@ jobs:
           label_pattern: ''
 
       # backport-action may leave the workspace checked out on the target
-      # branch; restore the workflow commit so the resolver runs trusted code.
+      # branch; restore the workflow commit so later steps run trusted code.
       - name: Restore workflow commit after backport action
-        if: steps.backport.outputs.was_successful == 'false'
+        if: always()
         run: git -c core.hooksPath=/dev/null checkout --force --detach "$GITHUB_SHA"
 
       # backport-action reports the failure but not the conflicting files.
