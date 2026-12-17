@@ -7,6 +7,16 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import time
+
+
+def job_deadline(max_seconds: int = 3000) -> float:
+    started = os.environ.get("JOB_STARTED_EPOCH")
+    try:
+        remaining = float(started) + max_seconds - time.time() if started else max_seconds
+    except ValueError:
+        remaining = max_seconds
+    return time.monotonic() + max(0.0, remaining)
 
 
 def tail(text: str, limit: int = 2000) -> str:
@@ -64,12 +74,16 @@ def run_verify_command(cwd: str, command: str, timeout: int = 900) -> tuple[bool
         except subprocess.TimeoutExpired:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
                 pass
             try:
                 proc.communicate(timeout=5)
             except subprocess.TimeoutExpired:
                 proc.kill()
+                try:
+                    proc.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
             return False, f"verification command timed out after {timeout}s"
     finally:
         shutil.rmtree(home, ignore_errors=True)

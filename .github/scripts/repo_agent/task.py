@@ -21,6 +21,7 @@ from .gitutil import (
     diff_has_conflict_markers,
     fetch_refs,
     git,
+    git_pointer_changed,
     has_tracked_changes,
     identity_args,
     is_ancestor,
@@ -31,6 +32,7 @@ from .gitutil import (
     resolve_ref,
     rev_list,
     scan_secrets,
+    snapshot_git_pointer,
     split_z,
     validate_branch_name,
     worktree_add,
@@ -38,7 +40,7 @@ from .gitutil import (
 )
 from .prompts import task_prompt
 from .resolve import _try_attempt
-from .util import issue_link, pr_link, run_url, run_verify_command, tail
+from .util import issue_link, job_deadline, pr_link, run_url, run_verify_command, tail
 
 
 class TaskError(RuntimeError):
@@ -65,6 +67,8 @@ def _declared_paths(wt: str, result: dict) -> set[str]:
         norm = os.path.normpath(rel)
         if os.path.isabs(rel) or norm == ".." or norm.startswith(".." + os.sep):
             continue
+        if norm == ".git" or norm.startswith(".git" + os.sep):
+            raise TaskError(f"resolved_files must not include git metadata: {rel}")
         full = os.path.join(wt, norm)
         if norm == "." or os.path.isdir(full):
             raise TaskError(f"resolved_files must list files, not directories: {rel}")
@@ -265,6 +269,11 @@ def main() -> int:
             base_branch=base_branch,
             commits_to_cherry_pick=commits_to_pick,
         )
+        task_deadline = job_deadline(3000)
+        remaining = task_deadline - time.monotonic()
+        if remaining < 30:
+            raise TaskError("time budget exceeded before running the agent")
+        git_snapshot = snapshot_git_pointer(wt)
         try:
             result = run_agent(
                 prompt,
@@ -273,11 +282,13 @@ def main() -> int:
                 llm["model"],
                 llm["base_url"],
                 llm["api_key"],
-                timeout=900,
+                timeout=min(900, int(remaining)),
             )
         except AgentError as exc:
             comment(f"Task failed while running the agent: {exc}" + (f"\nRun: {run_url_value}" if run_url_value else ""))
             return 1
+        if git_pointer_changed(wt, git_snapshot):
+            raise TaskError("agent modified worktree .git metadata")
 
         status = result.get("status")
         if status == "answered":
@@ -343,7 +354,8 @@ def main() -> int:
                 claude_bin,
                 llm,
                 verify_command,
-                time.monotonic() + 2400,
+                task_deadline,
+                token,
             )
             if not ok:
                 raise TaskError(f"cherry-pick failed: {state}")
@@ -409,7 +421,10 @@ def main() -> int:
         if hits:
             raise TaskError("possible secret detected in generated changes; refusing to push")
         if verify_command and not already_verified:
-            ok, output = run_verify_command(wt, verify_command, timeout=300)
+            remaining = task_deadline - time.monotonic()
+            if remaining < 30:
+                raise TaskError("time budget exceeded before verification")
+            ok, output = run_verify_command(wt, verify_command, timeout=min(300, int(remaining)))
             if not ok:
                 raise TaskError(f"verification command failed:\n{tail(output, 1500)}")
 

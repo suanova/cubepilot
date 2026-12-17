@@ -139,8 +139,10 @@ def main() -> int:
     # @suanova-bot mention
     llm_base_url = os.environ.get("LLM_BASE_URL", "")
     llm_model = os.environ.get("LLM_MODEL", "")
-    llm_api_key = os.environ.get("LLM_API_KEY", "")
-    if not (llm_base_url and llm_model and llm_api_key):
+    llm_api_key_set = os.environ.get("LLM_API_KEY_SET")
+    if llm_api_key_set is None:
+        llm_api_key_set = "true" if os.environ.get("LLM_API_KEY") else "false"
+    if not (llm_base_url and llm_model and llm_api_key_set == "true"):
         _reject(
             api,
             number,

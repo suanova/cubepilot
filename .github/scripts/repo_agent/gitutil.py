@@ -132,6 +132,37 @@ def branch_exists_remote(repo: str, token: str, branch: str) -> bool:
     raise GitError(f"git ls-remote failed for {branch}: {proc.stderr.strip()}")
 
 
+def fetch_branch(workspace: str, repo: str, token: str, branch: str) -> None:
+    url = repo_url(repo)
+    git(
+        workspace,
+        "fetch",
+        "--quiet",
+        url,
+        f"+refs/heads/{branch}:refs/remotes/origin/{branch}",
+        env=auth_env(token, repo),
+        check=True,
+    )
+
+
+def snapshot_git_pointer(wt: str) -> bytes | None:
+    path = os.path.join(wt, ".git")
+    try:
+        if os.path.isfile(path):
+            with open(path, "rb") as fh:
+                return fh.read()
+    except OSError:
+        return None
+    return None
+
+
+def git_pointer_changed(wt: str, snapshot: bytes | None) -> bool:
+    current = snapshot_git_pointer(wt)
+    if snapshot is None:
+        return os.path.exists(os.path.join(wt, ".git"))
+    return current != snapshot
+
+
 def fetch_refs(workspace: str, repo: str, token: str, pr_number: int | None = None) -> None:
     url = repo_url(repo)
     env = auth_env(token, repo)
@@ -295,10 +326,9 @@ def scan_secrets(diff_text: str, allowed_lines: dict[str, set[str]] | None = Non
         if allowed_lines is not None and content in allowed_lines.get(current_file, set()):
             continue
         added_lines.append(content)
-    added = "\n".join(added_lines)
     hits = []
     for pattern in SECRET_PATTERNS:
-        if pattern.search(added):
+        if any(pattern.search(line) for line in added_lines):
             hits.append(pattern.pattern)
     return hits
 
@@ -350,7 +380,11 @@ def commit_already_applied(wt: str, base_ref: str, sha: str) -> bool:
     for ref in (base_ref, "HEAD"):
         proc = git(wt, "cherry", ref, sha, check=False)
         if proc.returncode == 0 and any(
-            line.strip().startswith("- ") and sha.startswith(line.strip().split()[-1])
+            line.strip().startswith("- ")
+            and (
+                sha.startswith(line.strip().split()[-1])
+                or line.strip().split()[-1].startswith(sha)
+            )
             for line in proc.stdout.splitlines()
         ):
             return True

@@ -20,8 +20,10 @@ from .gitutil import (
     commit_subject,
     delete_remote_branch,
     diff_has_conflict_markers,
+    fetch_branch,
     fetch_refs,
     git,
+    git_pointer_changed,
     has_conflict_stages,
     has_text_conflict_markers,
     has_unmerged_entries,
@@ -35,6 +37,7 @@ from .gitutil import (
     resolve_ref,
     rev_list,
     scan_secrets,
+    snapshot_git_pointer,
     split_z,
     staged_file_has_conflict_markers,
     unmerged_files,
@@ -42,7 +45,7 @@ from .gitutil import (
     worktree_remove,
 )
 from .prompts import conflict_prompt
-from .util import pr_link, run_url, run_verify_command, tail
+from .util import job_deadline, pr_link, run_url, run_verify_command, tail
 
 
 def failed_targets(raw: str) -> list[str]:
@@ -111,11 +114,19 @@ def _attempt(
     llm: dict[str, str],
     verify_command: str,
     feedback: str,
+    token: str = "",
+    deadline: float | None = None,
 ) -> tuple[bool, str, str, str, list[str]]:
     """Try one replay/resolution attempt; returns (ok, state, worktree, summary, resolved_files)."""
     target_ref = f"refs/remotes/origin/{target}"
+    if token:
+        try:
+            fetch_branch(workspace, repo, token, target)
+        except Exception as exc:  # noqa: BLE001
+            return False, f"could not refresh target branch '{target}': {exc}", "", "", []
     if not resolve_ref(workspace, target_ref):
         return False, f"target branch '{target}' is not available locally", "", "", []
+    base_sha = git(workspace, "rev-parse", target_ref).stdout.strip()
     wt = ""
     success = False
     resolved_files: set[str] = set()
@@ -175,6 +186,10 @@ def _attempt(
                 commit_subjects=subjects,
                 feedback=feedback,
             )
+            remaining = (deadline - time.monotonic()) if deadline is not None else 480
+            if remaining < 30:
+                return False, "time budget exceeded before conflict resolution", "", "", []
+            git_snapshot = snapshot_git_pointer(wt)
             try:
                 result = run_agent(
                     prompt,
@@ -183,10 +198,12 @@ def _attempt(
                     llm["model"],
                     llm["base_url"],
                     llm["api_key"],
-                    timeout=480,
+                    timeout=min(480, int(remaining)),
                 )
             except AgentError as exc:
                 return False, f"agent failed: {exc}", "", "", []
+            if git_pointer_changed(wt, git_snapshot):
+                return False, "agent modified worktree .git metadata", "", "", []
             if result.get("status") != "success":
                 reason = result.get("summary") or result.get("clarification") or result.get("status")
                 return False, f"agent did not resolve the conflict: {reason}", "", "", []
@@ -210,6 +227,8 @@ def _attempt(
                 norm = os.path.normpath(rel)
                 if os.path.isabs(rel) or norm == ".." or norm.startswith(".." + os.sep):
                     continue
+                if norm == ".git" or norm.startswith(".git" + os.sep):
+                    return False, f"resolved_files must not include git metadata: {rel}", "", "", []
                 full = os.path.join(wt, norm)
                 if os.path.isdir(full) or norm == ".":
                     return False, f"resolved_files must list files, not directories: {rel}", "", "", []
@@ -287,8 +306,18 @@ def _attempt(
         allowed = allowed_lines_for_files(wt, files, [base, *shas])
         if scan_secrets(diff_text, allowed):
             return False, "possible secret detected in generated changes; refusing to push", "", "", []
+        if token:
+            try:
+                fetch_branch(workspace, repo, token, target)
+            except Exception as exc:  # noqa: BLE001
+                return False, f"could not refresh target branch '{target}': {exc}", "", "", []
+            if git(workspace, "rev-parse", target_ref).stdout.strip() != base_sha:
+                return False, "target branch moved during cherry-pick; retry", "", "", []
         if verify_command:
-            ok, output = run_verify_command(wt, verify_command, timeout=300)
+            remaining = (deadline - time.monotonic()) if deadline is not None else 300
+            if remaining < 30:
+                return False, "time budget exceeded before verification", "", "", []
+            ok, output = run_verify_command(wt, verify_command, timeout=min(300, int(remaining)))
             if not ok:
                 return False, f"verification command failed:\n{tail(output, 1500)}", "", "", []
         summary = "; ".join(filter(None, summaries)) or "cherry-pick applied cleanly"
@@ -313,6 +342,7 @@ def _try_attempt(
     llm: dict[str, str],
     verify_command: str,
     deadline: float | None = None,
+    token: str = "",
 ) -> tuple[bool, str, str, str, list[str]]:
     feedback = ""
     last: tuple[bool, str, str, str, list[str]] = (False, "unknown failure", "", "", [])
@@ -320,7 +350,18 @@ def _try_attempt(
         if deadline is not None and time.monotonic() >= deadline:
             return last
         last = _attempt(
-            workspace, repo, target, shas, pr_number, pr_title, claude_bin, llm, verify_command, feedback
+            workspace,
+            repo,
+            target,
+            shas,
+            pr_number,
+            pr_title,
+            claude_bin,
+            llm,
+            verify_command,
+            feedback,
+            token,
+            deadline,
         )
         if last[0]:
             return last
@@ -330,6 +371,7 @@ def _try_attempt(
             "verification command failed",
             "conflict markers remain",
             "conflict resolution for ",
+            "target branch moved during cherry-pick",
             "resolved_files must list files",
             "unmerged index entries remain",
             "git cherry-pick --continue failed",
@@ -384,7 +426,7 @@ def main() -> int:
             pass
         return 1
 
-    deadline = time.monotonic() + 2700
+    deadline = job_deadline(3000)
     for target in targets:
         branch = f"cherrypick-{pr_number}-to-{target}"
         if time.monotonic() >= deadline:
@@ -429,6 +471,7 @@ def main() -> int:
                 llm,
                 verify_command,
                 deadline,
+                token,
             )
         except Exception as exc:  # noqa: BLE001
             ok, state, wt, summary, resolved_list = False, f"unexpected error: {exc}", "", "", []
@@ -465,7 +508,7 @@ def main() -> int:
                 lines.append(f"Run: {run_url_value}")
             try:
                 api.post_comment(pr_number, _clip("\n".join(lines)))
-            except GitHubError as exc:
+            except Exception as exc:  # noqa: BLE001
                 print(f"could not post failure comment: {exc}", file=sys.stderr)
             continue
 

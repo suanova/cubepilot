@@ -28,7 +28,10 @@ jobs:
       issues: write          # issue comments and PR conversation comments
     if: >
       github.event.comment.user.type != 'Bot' &&
-      !endsWith(github.event.comment.user.login, '[bot]')
+      !endsWith(github.event.comment.user.login, '[bot]') &&
+      (contains(github.event.comment.body, '/cherrypick') ||
+       contains(github.event.comment.body, '/cherry-pick') ||
+       contains(github.event.comment.body, '@suanova-bot'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -48,7 +51,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           LLM_BASE_URL: ${{ vars.AGENT_LLM_BASE_URL }}
           LLM_MODEL: ${{ vars.AGENT_LLM_MODEL }}
-          LLM_API_KEY: ${{ secrets.AGENT_LLM_API_KEY }}
+          LLM_API_KEY_SET: ${{ secrets.AGENT_LLM_API_KEY != '' }}
         run: python3 .github/scripts/repo_agent.py prepare
 
   cherrypick:
@@ -59,6 +62,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 55
     steps:
+      - name: Record job start time
+        run: echo "JOB_STARTED_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
       # A PR opened with GITHUB_TOKEN triggers no workflows, so its CI would
       # never run. contents:write lets the push through; pull-requests:write
       # lets the action create PRs and comment on the source PR.
@@ -156,6 +162,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 55
     steps:
+      - name: Record job start time
+        run: echo "JOB_STARTED_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
       - name: Mint SUANOVA_BOT token
         id: app-token
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
