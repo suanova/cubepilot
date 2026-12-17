@@ -153,7 +153,7 @@ def validate_branch_name(branch: str, cwd: str) -> bool:
 
 
 def is_main_or_release_branch(branch: str) -> bool:
-    return branch == "main" or branch.startswith("release-")
+    return branch == "main" or (branch.startswith("release-") and branch[8:9].isdigit())
 
 
 def branch_exists_remote(repo: str, token: str, branch: str) -> bool:

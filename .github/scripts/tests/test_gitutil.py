@@ -54,6 +54,8 @@ class ValidationTests(GitTestBase):
         self.assertTrue(gitutil.is_main_or_release_branch("release-2.1"))
         self.assertFalse(gitutil.is_main_or_release_branch("feature-x"))
         self.assertFalse(gitutil.is_main_or_release_branch("mainline"))
+        self.assertFalse(gitutil.is_main_or_release_branch("release-notes"))
+        self.assertFalse(gitutil.is_main_or_release_branch("release-"))
 
     def test_scan_secrets(self):
         fake_gh = "ghp_" + "1234567890abcdefghijklmnopqrstuvwxyz"

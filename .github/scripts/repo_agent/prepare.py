@@ -118,7 +118,7 @@ def _handle_merge_event(api: GitHub, repo: str, token: str, workspace: str, pr: 
     entries = _decode_queue_markers(comments)
     if not entries:
         return 0
-    base = (pr.get("base") or {}).get("ref", "")
+    base = (pr.get("base") or {}).get("ref") or ""
     if not is_main_or_release_branch(base):
         message = (
             f"Cherry-pick queued request skipped: PR was merged into `{base}`, "
@@ -313,7 +313,7 @@ def main() -> int:
         except GitHubError as exc:
             _reject(api, number, f"Cherry-pick skipped: could not load PR #{number}: {exc}")
             return 0
-        base = (pr.get("base") or {}).get("ref", "")
+        base = (pr.get("base") or {}).get("ref") or ""
         if not is_main_or_release_branch(base):
             _reject(
                 api,
