@@ -590,7 +590,7 @@ def main() -> int:
             if run_url_value:
                 lines.append(f"Run: {run_url_value}")
             try:
-                api.post_comment(pr_number, _clip("\n".join(lines)))
+                api.post_comment(pr_number, _clip(redact_secrets("\n".join(lines))))
             except Exception as exc:  # noqa: BLE001
                 print(f"could not post failure comment: {exc}", file=sys.stderr)
             continue
@@ -675,7 +675,7 @@ def main() -> int:
             if run_url_value:
                 comment += f"\nRun: {run_url_value}"
             try:
-                api.post_comment(pr_number, _clip(comment))
+                api.post_comment(pr_number, _clip(redact_secrets(comment)))
             except Exception as exc:  # noqa: BLE001
                 print(f"could not post success comment: {exc}", file=sys.stderr)
         except Exception as exc:  # noqa: BLE001

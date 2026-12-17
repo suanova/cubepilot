@@ -161,10 +161,9 @@ Configuration for the agent (repo variables and secrets; no default model):
 optional `AGENT_VERIFY_COMMAND`, and secret `AGENT_LLM_API_KEY`. Without LLM
 configuration, conflict-free cherry-picks still work, mentions are rejected
 with an explanatory reply, and cherry-pick conflicts fall back to reporting the
-conflicting files. A cherry-pick that adds a new file under
-`.github/workflows/` works with the bot's current App permissions; modifying an
-existing workflow file may still be rejected unless the App holds the
-Workflows permission.
+conflicting files. The bot App holds `workflows: write` and the workflow requests
+`permission-workflows: write`, so cherry-picks that add or modify files under
+`.github/workflows/` can be pushed.
 
 ## Run
 

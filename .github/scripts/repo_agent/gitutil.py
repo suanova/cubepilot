@@ -13,7 +13,10 @@ BOT_NAME = "github-actions[bot]"
 BOT_EMAIL = "github-actions[bot]@users.noreply.github.com"
 ASSISTED_BY = "Assisted-by: Claude Code"
 
-_KEY_NAMES = r"api[_-]?key|secret[_-]?key|private[_-]?key|signing[_-]?key|secret|token|password|passwd"
+_KEY_NAMES = (
+    r"(?:[A-Za-z0-9_-]+[_-])?"
+    r"(?:api[_-]?key|secret[_-]?key|private[_-]?key|signing[_-]?key|secret|token|password|passwd)"
+)
 HIGH_CONFIDENCE_PATTERNS = [
     re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"),
     re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
@@ -26,12 +29,12 @@ _VALUE_TOKEN = r"[A-Za-z0-9_\-+/=.~%]"
 GENERIC_SECRET_PATTERNS = [
     re.compile(_KEY_PREFIX + r'"(?:[^"\\\n]|\\.){24,}"'),
     re.compile(_KEY_PREFIX + r"'(?:[^'\\\n]|\\.){24,}'"),
-    re.compile(_KEY_PREFIX + _VALUE_TOKEN + r"{24,}[ \t]*(?:[,;]?[ \t]*(?:#.*)?$)"),
+    re.compile(_KEY_PREFIX + _VALUE_TOKEN + r"{24,}[ \t]*(?:[,;}].*|#.*)?$"),
 ]
 SECRET_PATTERNS = HIGH_CONFIDENCE_PATTERNS + GENERIC_SECRET_PATTERNS
 SECRET_MULTILINE_PATTERNS = [
     re.compile(
-        r"""(?i:["']?(?:""" + _KEY_NAMES + r""")["']?)[ \t]*:[ \t]*(?:[|>][-+]?[0-9]?[ \t]*)?(?:\n[ \t]*(?:#.*)?)*\n"""
+        r"""(?i:["']?(?:""" + _KEY_NAMES + r""")["']?)[ \t]*:[ \t]*(?:[|>](?:[-+]?[0-9]?|[0-9][-+]?)[ \t]*(?:#.*)?)?(?:\n[ \t]*(?:#.*)?)*\n"""
         r"""[ \t]*(?:["'][^"'\n]{24,}["']|"""
         + _VALUE_TOKEN
         + r"""{24,}[ \t]*(?:[,;]?[ \t]*(?:#.*)?)?$)""",
@@ -43,8 +46,8 @@ _PEM_BLOCK_RE = re.compile(
     re.DOTALL,
 )
 _PEM_OPEN_RE = re.compile(
-    r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----(?:\n[A-Za-z0-9+/=]{8,})*",
-    re.MULTILINE,
+    r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----.*",
+    re.DOTALL,
 )
 _KEY_ASSIGN_RE = re.compile(
     r"""(?i:["']?(?:""" + _KEY_NAMES + r""")["']?)[ \t]*[:=][ \t]*"""
@@ -431,7 +434,9 @@ def add_assisted_by_to_range(wt: str, base_ref: str) -> None:
 
 
 _YAML_BLOCK_KEY_RE = re.compile(
-    r"""(?i)^[ \t]*(?:-[ \t]+)?["']?(?:""" + _KEY_NAMES + r""")["']?[ \t]*:[ \t]*(?:[|>][-+]?[0-9]?)?[ \t]*$"""
+    r"""(?i)^[ \t]*(?:-[ \t]+)?["']?(?:"""
+    + _KEY_NAMES
+    + r""")["']?[ \t]*:[ \t]*[|>](?:[-+]?[0-9]?|[0-9][-+]?)[ \t]*(?:#.*)?$"""
 )
 
 
@@ -466,6 +471,9 @@ def _redact_line_secrets(line: str) -> str:
                     idx += 1
             else:
                 while idx < len(line):
+                    if line[idx] == "\\" and idx + 1 < len(line):
+                        idx += 2
+                        continue
                     if line[idx] == "'":
                         if idx + 1 < len(line) and line[idx + 1] == "'":
                             idx += 2
@@ -507,7 +515,8 @@ def redact_secrets(text: str) -> str:
         line = lines[i]
         if _YAML_BLOCK_KEY_RE.match(line.rstrip("\r\n")):
             out.append(_redact_line_secrets(line))
-            key_indent = len(line) - len(line.lstrip(" \t"))
+            key_match = _KEY_ASSIGN_RE.search(line)
+            key_indent = key_match.start() if key_match else len(line) - len(line.lstrip(" \t"))
             j = i + 1
             while j < len(lines):
                 nxt = lines[j]
