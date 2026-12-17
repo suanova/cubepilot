@@ -42,27 +42,35 @@ def run_verify_command(cwd: str, command: str, timeout: int = 900) -> tuple[bool
     env.setdefault("GOMODCACHE", os.path.join(env["GOPATH"], "pkg", "mod"))
     env.setdefault("GOCACHE", os.path.join(orig_home, ".cache", "go-build"))
     env.setdefault("NPM_CONFIG_CACHE", os.path.join(orig_home, ".npm"))
-    proc = subprocess.Popen(
-        ["sh", "-c", command],
-        cwd=cwd,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        start_new_session=True,
-    )
+    proc = None
     try:
-        out, _ = proc.communicate(timeout=timeout)
-        return proc.returncode == 0, tail(out or "", 4000)
-    except subprocess.TimeoutExpired:
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        proc.communicate()
-        return False, f"verification command timed out after {timeout}s"
+            proc = subprocess.Popen(
+                ["sh", "-c", command],
+                cwd=cwd,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                start_new_session=True,
+            )
+        except OSError as exc:
+            return False, f"could not start verification command: {exc}"
+        try:
+            out, _ = proc.communicate(timeout=timeout)
+            return proc.returncode == 0, tail(out or "", 4000)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            return False, f"verification command timed out after {timeout}s"
     finally:
         shutil.rmtree(home, ignore_errors=True)
 

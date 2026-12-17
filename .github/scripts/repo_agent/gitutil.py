@@ -48,11 +48,13 @@ def git(
     env: dict[str, str] | None = None,
     check: bool = True,
     binary: bool = False,
+    input_text: str | None = None,
 ) -> subprocess.CompletedProcess:
     proc = subprocess.run(
         ["git", *args],
         cwd=cwd,
         env=_clean_env(env),
+        input=input_text,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=not binary,
@@ -246,19 +248,32 @@ def allowed_lines_for_files(wt: str, files: list[str], refs: list[str]) -> dict[
 
 
 def scan_secrets(diff_text: str, allowed_lines: dict[str, set[str]] | None = None) -> list[str]:
+    import ast
+
     added_lines = []
     current_file = ""
     in_hunk = False
     for line in diff_text.splitlines():
         if line.startswith("diff --git "):
             in_hunk = False
+            current_file = ""
             continue
         if line.startswith("@@"):
             in_hunk = True
             continue
         if not in_hunk:
-            if line.startswith("+++ b/"):
-                current_file = line[len("+++ b/") :].strip()
+            if line.startswith("+++ "):
+                spec = line[4:].strip()
+                if spec == "/dev/null":
+                    current_file = ""
+                elif spec.startswith('"'):
+                    try:
+                        decoded = ast.literal_eval(spec)
+                    except Exception:
+                        decoded = spec.strip('"')
+                    current_file = decoded[2:] if decoded.startswith("b/") else decoded
+                elif spec.startswith("b/"):
+                    current_file = spec[2:]
             continue
         if not line.startswith("+"):
             continue
@@ -312,12 +327,32 @@ def redact_secrets(text: str) -> str:
 def commit_already_applied(wt: str, base_ref: str, sha: str) -> bool:
     if is_ancestor(wt, sha, base_ref):
         return True
-    proc = git(wt, "cherry", base_ref, sha, check=False)
-    if proc.returncode != 0:
-        return False
-    for line in proc.stdout.splitlines():
-        parts = line.strip().split()
-        if len(parts) >= 2 and parts[0] == "-" and sha.startswith(parts[1]):
+    # A source commit with no file changes has nothing to cherry-pick.
+    file_diff = git(wt, "diff-tree", "--no-commit-id", "--name-only", "-r", sha, check=False)
+    if file_diff.returncode == 0 and not file_diff.stdout.strip():
+        return True
+    for ref in (base_ref, "HEAD"):
+        proc = git(wt, "cherry", ref, sha, check=False)
+        if proc.returncode == 0 and any(
+            line.strip().startswith("- ") and sha.startswith(line.strip().split()[-1])
+            for line in proc.stdout.splitlines()
+        ):
+            return True
+    # A combined/edited version of the change may not match patch-id; test whether
+    # the incoming diff can be reverse-applied to the current worktree.
+    patch = git(wt, "diff", f"{sha}^", sha, check=False)
+    if patch.returncode == 0 and patch.stdout.strip():
+        applied = git(
+            wt,
+            "apply",
+            "--reverse",
+            "--check",
+            "--whitespace=nowarn",
+            "-",
+            input_text=patch.stdout,
+            check=False,
+        )
+        if applied.returncode == 0:
             return True
     return False
 

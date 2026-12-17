@@ -320,6 +320,7 @@ def _try_attempt(
             "verification command failed",
             "conflict markers remain",
             "conflict separators remain",
+            "conflict resolution for ",
             "resolved_files must list files",
             "unmerged index entries remain",
             "git cherry-pick --continue failed",

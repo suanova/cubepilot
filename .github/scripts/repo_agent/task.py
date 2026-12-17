@@ -109,7 +109,15 @@ def _clip(text: str, limit: int = 50000) -> str:
     return text[:limit] + "\n...(truncated)"
 
 
-def _source_markdown(api: GitHub, number: int, is_pr: bool, issue: dict, pr: dict | None, commits: list[str]) -> str:
+def _source_markdown(
+    api: GitHub,
+    comment_api: GitHub,
+    number: int,
+    is_pr: bool,
+    issue: dict,
+    pr: dict | None,
+    commits: list[str],
+) -> str:
     lines = []
     labels = ", ".join((label.get("name") or "") for label in issue.get("labels", []))
     lines.append(f"Source: {'pull request' if is_pr else 'issue'} #{number}")
@@ -149,7 +157,7 @@ def _source_markdown(api: GitHub, number: int, is_pr: bool, issue: dict, pr: dic
         head_sha = (pr.get("head") or {}).get("sha")
         if head_sha:
             try:
-                runs = api.list_check_runs(head_sha)
+                runs = comment_api.list_check_runs(head_sha)
                 if runs:
                     lines.append("CI check runs on the PR head (truncated):")
                     budget = 8000
@@ -165,20 +173,24 @@ def _source_markdown(api: GitHub, number: int, is_pr: bool, issue: dict, pr: dic
                         if snippet:
                             summary += f" :: {snippet}"
                         if budget > 0:
-                            lines.append(summary[:budget])
-                            budget -= len(summary)
+                            piece = summary[:budget]
+                            lines.append(piece)
+                            budget -= len(piece)
                         run_id = run.get("id")
                         if run.get("conclusion") not in (None, "success") and run_id and budget > 0:
                             try:
-                                annotations = api.list_check_annotations(int(run_id))
+                                annotations = comment_api.list_check_annotations(int(run_id))
                                 for ann in annotations[:5]:
+                                    if budget <= 0:
+                                        break
                                     ann_text = (
                                         f"  annotation [{ann.get('annotation_level')}] "
                                         f"{ann.get('path')}:{ann.get('start_line')} "
                                         f"{ann.get('message')}"
                                     )
-                                    lines.append(ann_text[:budget])
-                                    budget -= len(ann_text)
+                                    piece = ann_text[:budget]
+                                    lines.append(piece)
+                                    budget -= len(piece)
                             except GitHubError:
                                 pass
                         if budget <= 0:
@@ -251,7 +263,7 @@ def main() -> int:
             except Exception as exc:  # noqa: BLE001
                 print(f"could not resolve PR commits for cherrypick context: {exc}")
 
-        source = _source_markdown(api, number, is_pr, issue, pr, commits_to_pick)
+        source = _source_markdown(api, comment_api, number, is_pr, issue, pr, commits_to_pick)
         wt = worktree_add(workspace, base_ref)
         available_refs = "origin/*" + (
             f" and refs/repo-agent/pr/{number}/head" if is_pr else ""
