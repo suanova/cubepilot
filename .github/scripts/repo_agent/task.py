@@ -81,7 +81,7 @@ def _stage_agent_changes(wt: str, result: dict) -> None:
     declared = _declared_paths(wt, result)
     git(wt, "add", "-u", check=False)
     for path in sorted(declared):
-        git(wt, "add", "--", path)
+        git(wt, "--literal-pathspecs", "add", "--", path)
     staged_new = split_z(
         git(
             wt, "diff", "--cached", "--name-only", "-z", "--no-renames", "--diff-filter=A"
@@ -260,7 +260,12 @@ def main() -> int:
                 print(f"could not resolve PR commits for cherrypick context: {exc}")
 
         source = _source_markdown(api, comment_api, number, is_pr, issue, pr, commits_to_pick)
-        wt = worktree_add(workspace, base_ref)
+        start_ref = base_ref
+        if is_pr and pr and pr.get("state") == "open":
+            pr_ref = f"refs/repo-agent/pr/{number}/head"
+            if resolve_ref(workspace, pr_ref):
+                start_ref = pr_ref
+        wt = worktree_add(workspace, start_ref)
         prompt = task_prompt(
             repo=repo,
             trigger=trigger,
@@ -370,18 +375,18 @@ def main() -> int:
             summary_text = summary
             already_verified = bool(verify_command)
         else:
-            if not is_ancestor(wt, base_ref, "HEAD"):
-                raise TaskError("agent's commits are not based on the base branch")
-            ahead_commits = rev_list(wt, f"{base_ref}..HEAD")
+            if not is_ancestor(wt, start_ref, "HEAD"):
+                raise TaskError("agent's commits are not based on the starting branch")
+            ahead_commits = rev_list(wt, f"{start_ref}..HEAD")
             if ahead_commits:
-                base_sha = git(wt, "rev-parse", base_ref).stdout.strip()
-                first_line = git(wt, "rev-list", "--reverse", "--parents", f"{base_ref}..HEAD").stdout.splitlines()[0]
+                base_sha = git(wt, "rev-parse", start_ref).stdout.strip()
+                first_line = git(wt, "rev-list", "--reverse", "--parents", f"{start_ref}..HEAD").stdout.splitlines()[0]
                 first_parts = first_line.split()
                 if len(first_parts) < 2 or first_parts[1] != base_sha:
-                    raise TaskError("agent's commits are not directly based on the base branch")
-                if git(wt, "rev-list", "--merges", f"{base_ref}..HEAD").stdout.strip():
+                    raise TaskError("agent's commits are not directly based on the starting branch")
+                if git(wt, "rev-list", "--merges", f"{start_ref}..HEAD").stdout.strip():
                     raise TaskError("generated branch contains merge commits")
-                identities = git(wt, "log", "--format=%ae%x00%ce", f"{base_ref}..HEAD").stdout.splitlines()
+                identities = git(wt, "log", "--format=%ae%x00%ce", f"{start_ref}..HEAD").stdout.splitlines()
                 for identity in identities:
                     parts = identity.split("\x00")
                     if len(parts) != 2 or parts[0] != BOT_EMAIL or parts[1] != BOT_EMAIL:
@@ -389,14 +394,19 @@ def main() -> int:
             suffix = (run_id or _random_suffix()) + (
                 f"-{run_attempt}" if run_id and run_attempt else ""
             )
-            base_for_diff = base_ref
+            base_for_diff = start_ref
             pr_base = base_branch
+            if is_pr and pr and pr.get("state") == "open":
+                head_repo = ((pr.get("head") or {}).get("repo") or {}).get("full_name")
+                head_ref = (pr.get("head") or {}).get("ref")
+                if head_repo == repo and head_ref:
+                    pr_base = head_ref
             branch = f"task-{number}-{suffix}"
             pr_title = _clean_title(result.get("pr_title"), result.get("summary"), f"Agent task for #{number}")
             pr_body = result.get("pr_body") or result.get("summary") or ""
-            ahead = rev_list(wt, f"{base_ref}..HEAD")
+            ahead = rev_list(wt, f"{start_ref}..HEAD")
             if ahead:
-                git(wt, "reset", "--soft", base_ref)
+                git(wt, "reset", "--soft", start_ref)
             _stage_agent_changes(wt, result)
             if not git(wt, "diff", "--cached", "--name-only").stdout.strip():
                 raise TaskError("agent produced no changes")

@@ -19,7 +19,10 @@ SECRET_PATTERNS = [
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
     re.compile(r"AKIA[0-9A-Z]{16}"),
     re.compile(r"\bsk-[A-Za-z0-9_\-]{20,}\b"),
-    re.compile(r"(?i)(?:api[_-]?key|secret|token|password)\s*[:=]\s*['\"][A-Za-z0-9_\-]{24,}['\"]"),
+    re.compile(r"(?i)(?:api[_-]?key|secret|token|password)[ \t]*[:=][ \t]*['\"][A-Za-z0-9_\-]{24,}['\"]"),
+]
+SECRET_MULTILINE_PATTERNS = [
+    re.compile(r"(?i)(?:api[_-]?key|secret|token|password)[ \t]*:[ \t]*\n[ \t]*['\"][A-Za-z0-9_\-]{24,}['\"]"),
 ]
 
 
@@ -176,6 +179,16 @@ def fetch_refs(workspace: str, repo: str, token: str, pr_number: int | None = No
     )
     if proc.returncode != 0:
         raise GitError(f"could not fetch branches: {proc.stderr.strip()}")
+    if pr_number:
+        git(
+            workspace,
+            "fetch",
+            "--quiet",
+            url,
+            f"+refs/pull/{pr_number}/head:refs/repo-agent/pr/{pr_number}/head",
+            env=env,
+            check=False,
+        )
 
 
 
@@ -330,6 +343,10 @@ def scan_secrets(diff_text: str, allowed_lines: dict[str, set[str]] | None = Non
     for pattern in SECRET_PATTERNS:
         if any(pattern.search(line) for line in added_lines):
             hits.append(pattern.pattern)
+    chunk = "\n".join(added_lines)
+    for pattern in SECRET_MULTILINE_PATTERNS:
+        if pattern.search(chunk):
+            hits.append(pattern.pattern)
     return hits
 
 
@@ -363,7 +380,7 @@ def add_assisted_by_to_range(wt: str, base_ref: str) -> None:
 
 def redact_secrets(text: str) -> str:
     redacted = text
-    for pattern in SECRET_PATTERNS:
+    for pattern in SECRET_PATTERNS + SECRET_MULTILINE_PATTERNS:
         redacted = pattern.sub("[REDACTED]", redacted)
     return redacted
 
@@ -422,7 +439,7 @@ def delete_remote_branch(wt: str, repo: str, token: str, branch: str) -> None:
 
 
 def is_ignored(wt: str, path: str) -> bool:
-    proc = git(wt, "check-ignore", "-q", "--", path, check=False)
+    proc = git(wt, "--literal-pathspecs", "check-ignore", "-q", "--", path, check=False)
     return proc.returncode == 0
 
 
@@ -582,14 +599,29 @@ def pr_commits_for_cherrypick(api, workspace: str, pr: dict) -> list[str]:
         return any(p.get("number") == pr_number for p in api.get_commit_pulls(sha))
 
     if parents:
-        first_parent = parents[0]
-        if associated(first_parent) and associated(merge_sha):
-            out = git(workspace, "rev-list", "--reverse", f"{merge_sha}~{pull_commit_count}..{merge_sha}").stdout
-            commits = [line.strip() for line in out.splitlines() if line.strip()]
-            if commits:
-                return commits
-        if not associated(first_parent) and associated(merge_sha):
+        chain: list[str] = []
+        current = merge_sha
+        limit = max(pull_commit_count + 5, 50)
+        while len(chain) < limit and associated(current):
+            chain.append(current)
+            parent_line = git(workspace, "rev-list", "--parents", "-n", "1", current).stdout.split()
+            if len(parent_line) < 2:
+                break
+            current = parent_line[1]
+        if chain:
+            return list(reversed(chain))
+        if pull_commit_count <= 1:
             return [merge_sha]
+        out = git(
+            workspace,
+            "rev-list",
+            "--reverse",
+            "--no-merges",
+            f"{merge_sha}~{pull_commit_count}..{merge_sha}",
+        ).stdout
+        commits = [line.strip() for line in out.splitlines() if line.strip()]
+        if commits:
+            return commits
 
     commits = []
     missing = []

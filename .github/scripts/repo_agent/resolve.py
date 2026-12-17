@@ -251,7 +251,7 @@ def _attempt(
                 )
             git(wt, "add", "-u")
             for norm in sorted(declared):
-                git(wt, "add", "--", norm)
+                git(wt, "--literal-pathspecs", "add", "--", norm)
                 resolved_files.add(norm)
             untracked = split_z(git(wt, "ls-files", "--others", "--exclude-standard", "-z").stdout)
             if untracked:
@@ -320,7 +320,9 @@ def _attempt(
             ok, output = run_verify_command(wt, verify_command, timeout=min(300, int(remaining)))
             if not ok:
                 return False, f"verification command failed:\n{tail(output, 1500)}", "", "", []
-        summary = "; ".join(filter(None, summaries)) or "cherry-pick applied cleanly"
+        summary = "; ".join(filter(None, summaries)) or (
+            "conflicts resolved by agent" if encountered_conflict else "cherry-pick applied cleanly"
+        )
         state = "resolved" if encountered_conflict else "clean"
         success = True
         return True, state, wt, summary, sorted(resolved_files)
@@ -540,14 +542,22 @@ def main() -> int:
                     "> [!NOTE]\n"
                     "> This cherry-pick was replayed by the repository agent after the backport action failed.\n"
                 )
-            body_lines = [
-                banner,
+            changed = changed_files(wt, f"refs/remotes/origin/{target}")
+            workflow_touched = [f for f in changed if f.startswith(".github/workflows/")]
+            body_lines = [banner]
+            if workflow_touched:
+                body_lines.append(
+                    "> [!CAUTION]\n> This change touches GitHub Actions workflow files: "
+                    + ", ".join(f"`{p}`" for p in workflow_touched)
+                    + "\n"
+                )
+            body_lines.extend([
                 f"Cherry-picked from #{pr_number} onto `{target}`.",
                 "",
                 f"- Source PR: {pr_link(repo, pr_number)}",
                 f"- Commits: `{' '.join(shas)}`",
                 f"- Summary: {summary}",
-            ]
+            ])
             if state == "resolved":
                 body_lines.append(f"- Model: `{llm.get('model', '')}`")
             if resolved_list:
@@ -564,8 +574,8 @@ def main() -> int:
                 created = api.create_pull(
                     head=branch,
                     base=target,
-                    title=f"[cherrypick {target}] {pr_title}"[:256],
-                    body=_clip("\n".join(body_lines)),
+                    title=redact_secrets(f"[cherrypick {target}] {pr_title}")[:256],
+                    body=_clip(redact_secrets("\n".join(body_lines))),
                     draft=True,
                 )
             except Exception:
