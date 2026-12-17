@@ -181,11 +181,8 @@ class PrepareTests(unittest.TestCase):
         self.assertEqual(out["targets"], "release-2.0")
         self.assertTrue(any("release-2.1" in c for c in gh.comments))
         self.assertTrue(any("cannot cherry-pick into main" in c for c in gh.comments))
-        self.assertNotIn("repo-agent-queue:", issue_comments[0]["body"])
-        self.assertNotIn("repo-agent-queue:", issue_comments[1]["body"])
-        os.remove(self.output_path)
-        self.assertEqual(self.run_prepare(gh), 0)
-        self.assertEqual(self.outputs(), {})
+        self.assertIn("repo-agent-queue:", issue_comments[0]["body"])
+        self.assertIn("repo-agent-queue:", issue_comments[1]["body"])
 
     def test_merge_event_transient_error_posts_and_fails(self):
         pr = {
@@ -269,6 +266,7 @@ class PrepareTests(unittest.TestCase):
         self.assertEqual(self.run_prepare(gh), 0)
         self.assertEqual(self.outputs(), {})
         self.assertTrue(any("matches this PR's head branch" in c for c in gh.comments))
+        self.assertNotIn("repo-agent-queue:", gh.issue_comments[0]["body"])
 
     def test_merge_event_interrupted_keeps_markers(self):
         pr = {
@@ -294,7 +292,7 @@ class PrepareTests(unittest.TestCase):
         self.assertIn("repo-agent-queue:", issue_comments[0]["body"])
         self.assertIn("repo-agent-queue:", issue_comments[1]["body"])
 
-    def test_merge_event_branch_error_drops_entry_targets(self):
+    def test_merge_event_branch_error_keeps_valid_targets(self):
         pr = {
             "number": 7,
             "merged": True,
@@ -312,26 +310,32 @@ class PrepareTests(unittest.TestCase):
             prepare, "branch_exists_remote", side_effect=[True, RuntimeError("boom")]
         ):
             rc = prepare.main()
-        self.assertEqual(rc, 1)
-        self.assertEqual(self.outputs(), {})
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.outputs()["targets"], "release-2.0")
+        self.assertTrue(any("release-2.1" in c for c in gh.comments))
         self.assertIn("repo-agent-queue:", issue_comments[0]["body"])
 
-    def test_merge_event_consumption_failure_still_dispatches(self):
-        pr = {
-            "number": 7,
-            "merged": True,
-            "base": {"ref": "main"},
-            "head": {"ref": "feature"},
-        }
-        with open(self.event_path, "w", encoding="utf-8") as fh:
-            json.dump({"action": "closed", "pull_request": pr}, fh)
+    def test_consume_queue_marks_markers_processed(self):
         marker = prepare._encode_queue_marker(11, ["release-2.0"], "alice")
         issue_comments = [
             {"id": 21, "user": {"login": "github-actions[bot]", "type": "Bot"}, "body": queued(marker)}
         ]
-        gh = FakeGitHub(permission={"alice": "write"}, comments=issue_comments, update_error=True)
-        self.assertEqual(self.run_prepare(gh), 0)
-        self.assertEqual(self.outputs()["targets"], "release-2.0")
+        gh = FakeGitHub(comments=issue_comments)
+        os.environ["PR_NUMBER"] = "7"
+        with mock.patch.object(prepare, "GitHub", return_value=gh):
+            self.assertEqual(prepare.consume_queued(), 0)
+        self.assertNotIn("repo-agent-queue:", issue_comments[0]["body"])
+        self.assertIn("processed", issue_comments[0]["body"])
+
+    def test_consume_queue_failure_reports_error(self):
+        marker = prepare._encode_queue_marker(11, ["release-2.0"], "alice")
+        issue_comments = [
+            {"id": 21, "user": {"login": "github-actions[bot]", "type": "Bot"}, "body": queued(marker)}
+        ]
+        gh = FakeGitHub(comments=issue_comments, update_error=True)
+        os.environ["PR_NUMBER"] = "7"
+        with mock.patch.object(prepare, "GitHub", return_value=gh):
+            self.assertEqual(prepare.consume_queued(), 1)
         self.assertIn("repo-agent-queue:", issue_comments[0]["body"])
 
     def test_merge_event_ignores_unprefixed_marker(self):

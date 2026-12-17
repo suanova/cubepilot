@@ -124,14 +124,15 @@ def _handle_merge_event(api: GitHub, repo: str, token: str, workspace: str, pr: 
         author = entry["author"]
         entry_targets = [str(t) for t in entry["targets"]]
         entry_error = False
-        targets_before = len(targets)
         if not author:
             skipped.append(f"queued request #{entry['comment_id']}: missing author")
         elif author not in permissions:
             try:
                 permissions[author] = api.get_permission(author)
             except GitHubError as exc:
-                errors.append(f"could not check permission for {author}: {exc}")
+                errors.append(
+                    f"`{', '.join(entry_targets)}`: could not check permission for {author}: {exc}"
+                )
                 entry_error = True
         if not entry_error and author:
             if permissions.get(author) not in ("admin", "maintain", "write"):
@@ -156,13 +157,11 @@ def _handle_merge_event(api: GitHub, repo: str, token: str, workspace: str, pr: 
                     except Exception as exc:  # noqa: BLE001
                         errors.append(f"could not verify target branch `{target}`: {exc}")
                         entry_error = True
-                        break
+                        continue
                     if not exists:
                         skipped.append(f"`{target}`: branch does not exist")
                         continue
                     targets.append(target)
-        if entry_error:
-            del targets[targets_before:]
         marker_id = entry.get("marker_comment_id")
         if not entry_error and marker_id:
             consumed.setdefault(int(marker_id), entry)
@@ -185,23 +184,43 @@ def _handle_merge_event(api: GitHub, repo: str, token: str, workspace: str, pr: 
             api.post_comment(number, message)
         except GitHubError as exc:
             print(f"could not post queue report comment: {exc}", file=sys.stderr)
-    if targets:
-        _write_outputs(
-            {
-                "command": "cherrypick",
-                "trigger": "cherrypick",
-                "targets": " ".join(targets),
-                "instruction_b64": "",
-                "base_branch": "main",
-            }
-        )
-    # Consume markers only after validation and dispatch succeed, so a timed-out prepare can be retried.
-    # Best-effort: a failed PATCH must not block dispatch of already validated targets.
-    for marker_id, entry in consumed.items():
-        _consume_marker(api, marker_id, entry.get("marker_body", ""))
     if not targets:
+        # No dispatch will run, so terminal skips can be consumed now; failed entries stay retryable.
+        for marker_id, entry in consumed.items():
+            _consume_marker(api, marker_id, entry.get("marker_body", ""))
         return 1 if errors else 0
+    _write_outputs(
+        {
+            "command": "cherrypick",
+            "trigger": "cherrypick",
+            "targets": " ".join(targets),
+            "instruction_b64": "",
+            "base_branch": "main",
+        }
+    )
+    # Dispatch is deferred to the cherrypick job; its cleanup step consumes the markers.
     return 0
+
+
+def consume_queued() -> int:
+    token = os.environ.get("GH_TOKEN", "")
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    number_raw = os.environ.get("PR_NUMBER", "")
+    if not token or not repo or not number_raw.isdigit():
+        print("missing GH_TOKEN, GITHUB_REPOSITORY, or PR_NUMBER", file=sys.stderr)
+        return 1
+    api = GitHub(token, repo)
+    try:
+        comments = api.list_issue_comments(int(number_raw))
+    except GitHubError as exc:
+        print(f"could not list PR comments: {exc}", file=sys.stderr)
+        return 1
+    ok = True
+    for entry in _decode_queue_markers(comments):
+        marker_id = entry.get("marker_comment_id")
+        if marker_id and not _consume_marker(api, int(marker_id), entry.get("marker_body", "")):
+            ok = False
+    return 0 if ok else 1
 
 
 def _reject(api: GitHub, number: int, body: str) -> None:

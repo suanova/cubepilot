@@ -175,6 +175,15 @@ jobs:
           CLAUDE_BIN: ${{ runner.temp }}/claude-cli/node_modules/.bin/claude
         run: python3 .github/scripts/repo_agent.py resolve
 
+      # Consume queued request markers only after the cherry-pick job actually ran.
+      - name: Mark queued requests processed
+        if: always() && github.event_name == 'pull_request_target'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: python3 .github/scripts/repo_agent.py consume-queue
+
   agent:
     name: Run agent task
     needs: prepare
