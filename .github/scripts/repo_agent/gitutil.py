@@ -812,8 +812,8 @@ def commit_already_applied(wt: str, base_ref: str, sha: str) -> bool:
     return False
 
 
-def delete_remote_branch(wt: str, repo: str, token: str, branch: str) -> None:
-    git(
+def delete_remote_branch(wt: str, repo: str, token: str, branch: str) -> bool:
+    proc = git(
         wt,
         *identity_args(),
         "push",
@@ -823,6 +823,18 @@ def delete_remote_branch(wt: str, repo: str, token: str, branch: str) -> None:
         env=auth_env(token, repo),
         check=False,
     )
+    return proc.returncode == 0
+
+
+def scan_commit_history_secrets(wt: str, base_ref: str) -> list[str]:
+    commits = rev_list(wt, f"{base_ref}..HEAD")
+    hits: list[str] = []
+    for sha in commits:
+        diff = git(wt, "show", "--format=", "--unified=0", sha, check=False).stdout
+        for hit in scan_secrets(diff):
+            if hit not in hits:
+                hits.append(hit)
+    return hits
 
 
 def is_ignored(wt: str, path: str) -> bool:

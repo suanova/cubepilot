@@ -37,6 +37,7 @@ from .gitutil import (
     redact_secrets,
     resolve_ref,
     rev_list,
+    scan_commit_history_secrets,
     scan_secret_warnings,
     scan_secrets,
     snapshot_git_pointer,
@@ -304,7 +305,7 @@ def _attempt(
                 if norm == ".git" or norm.startswith(".git" + os.sep):
                     return False, f"resolved_files must not include git metadata: {rel}", "", "", []
                 full = os.path.join(wt, norm)
-                if os.path.isdir(full) or norm == ".":
+                if (os.path.isdir(full) and not os.path.islink(full)) or norm == ".":
                     return False, f"resolved_files must list files, not directories: {rel}", "", "", []
                 if os.path.isfile(full) or os.path.islink(full):
                     if is_ignored(wt, norm):
@@ -380,7 +381,7 @@ def _attempt(
         if diff_has_conflict_markers(wt, base, allowed):
             return False, "conflict markers remain in the diff", "", "", []
         diff_text = git(wt, "diff", "--unified=0", f"{base}...HEAD").stdout
-        if scan_secrets(diff_text, allowed):
+        if scan_secrets(diff_text, allowed) or scan_commit_history_secrets(wt, base):
             return False, "possible secret detected in generated changes; refusing to push", "", "", []
         if scan_secret_warnings(diff_text, allowed):
             summaries.append(
@@ -649,9 +650,13 @@ def main() -> int:
                     body=_clip(redact_secrets("\n".join(body_lines))),
                     draft=True,
                 )
-            except Exception:
-                delete_remote_branch(wt, repo, token, branch)
-                raise
+            except Exception as exc:
+                rolled_back = delete_remote_branch(wt, repo, token, branch)
+                if rolled_back:
+                    raise
+                raise RuntimeError(
+                    f"{exc}; rollback failed, branch `{branch}` may remain and need cleanup"
+                ) from exc
             pr_html = created.get("html_url") or pr_link(repo, created.get("number", 0))
             if state == "resolved":
                 comment = (

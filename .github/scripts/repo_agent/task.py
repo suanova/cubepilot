@@ -31,6 +31,7 @@ from .gitutil import (
     redact_secrets,
     resolve_ref,
     rev_list,
+    scan_commit_history_secrets,
     scan_secret_warnings,
     scan_secrets,
     snapshot_git_pointer,
@@ -71,7 +72,7 @@ def _declared_paths(wt: str, result: dict) -> set[str]:
         if norm == ".git" or norm.startswith(".git" + os.sep):
             raise TaskError(f"resolved_files must not include git metadata: {rel}")
         full = os.path.join(wt, norm)
-        if norm == "." or os.path.isdir(full):
+        if norm == "." or (os.path.isdir(full) and not os.path.islink(full)):
             raise TaskError(f"resolved_files must list files, not directories: {rel}")
         if os.path.isfile(full) or os.path.islink(full):
             if is_ignored(wt, norm):
@@ -448,7 +449,7 @@ def main() -> int:
         if diff_has_conflict_markers(wt, base_for_diff, allowed):
             raise TaskError("generated diff contains conflict markers")
         diff_text = git(wt, "diff", "--unified=0", f"{base_for_diff}...HEAD").stdout
-        hits = scan_secrets(diff_text, allowed)
+        hits = scan_secrets(diff_text, allowed) or scan_commit_history_secrets(wt, base_for_diff)
         if hits:
             raise TaskError("possible secret detected in generated changes; refusing to push")
         if action != "cherrypick" and scan_secret_warnings(diff_text, allowed):
@@ -513,9 +514,13 @@ def main() -> int:
                 body=_clip(redact_secrets("\n".join(body_lines)), 60000),
                 draft=True,
             )
-        except Exception:
-            delete_remote_branch(wt, repo, token, branch)
-            raise
+        except Exception as exc:
+            rolled_back = delete_remote_branch(wt, repo, token, branch)
+            if rolled_back:
+                raise
+            raise RuntimeError(
+                f"{exc}; rollback failed, branch `{branch}` may remain and need cleanup"
+            ) from exc
         html = created.get("html_url") or pr_link(repo, created.get("number", 0))
         comment(
             f"Opened draft PR: {html}\n\nSummary: {summary_text}"

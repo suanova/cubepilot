@@ -12,6 +12,9 @@ from repo_agent.resolve import failed_targets
 
 class GitTestBase(unittest.TestCase):
     def setUp(self):
+        self.old_home = os.environ.get("HOME")
+        self.home = tempfile.mkdtemp(prefix="repo-agent-home-test-")
+        os.environ["HOME"] = self.home
         self.repo = tempfile.mkdtemp(prefix="repo-agent-test-")
         gitutil.git(self.repo, "init", "-q")
         gitutil.git(self.repo, "config", "user.name", "Test")
@@ -22,6 +25,9 @@ class GitTestBase(unittest.TestCase):
 
     def tearDown(self):
         shutil.rmtree(self.repo, ignore_errors=True)
+        shutil.rmtree(self.home, ignore_errors=True)
+        if self.old_home is not None:
+            os.environ["HOME"] = self.old_home
 
     def write(self, name, content):
         path = os.path.join(self.repo, name)
@@ -137,9 +143,13 @@ class CherryPickTests(GitTestBase):
         source_sha = self.commit("source change")
         wt = gitutil.worktree_add(self.repo, f"{source_sha}~1")
         try:
+            before = gitutil.git(wt, "rev-parse", "HEAD").stdout.strip()
             conflict, skipped = gitutil.cherry_pick(wt, [source_sha])
             self.assertFalse(conflict)
             self.assertFalse(skipped)
+            after = gitutil.git(wt, "rev-parse", "HEAD").stdout.strip()
+            self.assertNotEqual(before, after)
+            self.assertIn("new", gitutil.git(wt, "show", "HEAD:file.txt").stdout)
         finally:
             gitutil.worktree_remove(self.repo, wt)
 

@@ -58,10 +58,11 @@ printf '{{"type":"result","is_error":false,"structured_output":{{"status":"succe
     def test_run_agent_timeout(self):
         slow = os.path.join(self.tmp, "slow")
         with open(slow, "w", encoding="utf-8") as fh:
-            fh.write("#!/bin/sh\nsleep 5\n")
+            fh.write("#!/bin/sh\nexec sleep 5\n")
         os.chmod(slow, os.stat(slow).st_mode | stat.S_IEXEC)
-        with self.assertRaises(AgentError):
+        with self.assertRaises(AgentError) as ctx:
             run_agent("p", self.tmp, slow, "m", "u", "k", timeout=0.2)
+        self.assertIn("timed out", str(ctx.exception))
 
     def test_validate_result(self):
         self.assertEqual(validate_result({"status": "answered", "summary": "x"})["status"], "answered")
