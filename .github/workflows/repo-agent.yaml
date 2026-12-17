@@ -124,10 +124,18 @@ jobs:
             done <<<"$keys"
           done
           rm -f "$RUNNER_TEMP"/git-credentials-*.config
-          if git config --local --get-regexp '^(includeIf\.|http\..*extraheader)' >/dev/null 2>&1; then
-            echo "checkout credentials remain in git config" >&2
-            exit 1
-          fi
+          for scope in --local --global; do
+            if remaining=$(git config "$scope" --get-regexp '^(includeIf\.|http\..*extraheader)'); then
+              echo "checkout credentials remain in git config ($scope): $remaining" >&2
+              exit 1
+            else
+              status=$?
+              if [ "$status" -ne 1 ]; then
+                echo "git config check failed ($scope, status $status)" >&2
+                exit 1
+              fi
+            fi
+          done
 
 
       - name: Set up Node for Claude Code CLI

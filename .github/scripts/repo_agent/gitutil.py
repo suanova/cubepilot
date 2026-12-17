@@ -27,7 +27,8 @@ HIGH_CONFIDENCE_PATTERNS = [
     re.compile(r"AKIA[0-9A-Z]{16}"),
     re.compile(r"\bsk-[A-Za-z0-9_\-]{20,}\b"),
     re.compile(
-        r"""(?i:["']?authorization["']?[ \t]*[:=][ \t]*["']?(?:bearer|basic|digest|token)[ \t]+(?![$<{])[A-Za-z0-9._~+/=-]{16,}["']?)"""
+        r"""(?i:["']?authorization["']?[ \t]*[:=][ \t]*["']?(?:bearer|basic|digest|token)[ \t]+"""
+        r"""(?![$<{])(?![A-Z0-9_]*_[A-Z0-9_]*(?:[ \t"']|$))[^\s"']{8,}["']?)"""
     ),
 ]
 _KEY_PREFIX = r"(?i:[\"']?(?:" + _KEY_NAMES + r")[\"']?)[ \t]*[:=][ \t]*"
@@ -699,7 +700,7 @@ def _is_inside_quotes(line: str, pos: int) -> bool:
                 quote = None
         elif ch == "#" and (idx == 0 or line[idx - 1] in " \t"):
             return False
-        elif ch in ('"', "'", "`") and (
+        elif ch in ('"', "'") and (
             idx == 0 or line[idx - 1] in " \t:=,[{("
         ):
             quote = ch
