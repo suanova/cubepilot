@@ -448,7 +448,7 @@ def _try_attempt(
         )
         if last[0]:
             return last
-        print(f"attempt {attempt} to {target} failed: {last[1]}")
+        print(f"attempt {attempt} to {target} failed: {redact_secrets(last[1])}")
         retryable = last[1].startswith((
             "agent ",
             "verification command failed",
@@ -493,7 +493,11 @@ def main() -> int:
     api = GitHub(token, repo)
     try:
         fetch_refs(workspace, repo, token, pr_number)
-        shas = shas_from_action_comment(api, pr_number, run_url_value)
+        try:
+            shas = shas_from_action_comment(api, pr_number, run_url_value)
+        except Exception as exc:  # noqa: BLE001
+            print(f"could not read action comment: {exc}; resolving commits from PR")
+            shas = []
         pr = api.get_pull(pr_number)
         pr_title = pr.get("title") or f"PR #{pr_number}"
         if not shas:

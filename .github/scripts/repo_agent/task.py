@@ -17,6 +17,7 @@ from .gitutil import (
     allowed_lines_for_files,
     branch_exists_remote,
     changed_files,
+    commit_already_applied,
     delete_remote_branch,
     diff_has_conflict_markers,
     fetch_refs,
@@ -363,6 +364,11 @@ def main() -> int:
                 link = pr_link(repo, existing[0]["number"]) if existing else f"`{branch}`"
                 comment(f"Task result not pushed: branch `{branch}` already exists. See {link}.")
                 return 0
+            if all(commit_already_applied(wt, target_ref, sha) for sha in commits_to_pick):
+                comment(
+                    f"Cherry-pick not needed: the change from #{number} is already present on `{target}`."
+                )
+                return 0
             source_title = pr.get("title") or f"PR #{number}"
             ok, state, new_wt, summary, resolved_list = _try_attempt(
                 workspace,
@@ -384,7 +390,7 @@ def main() -> int:
             branch = f"cherrypick-{number}-to-{target}"
             pr_base = target
             pr_title = f"[cherrypick {target}] {source_title}"[:256]
-            pr_body = result.get("pr_body") or summary or ""
+            pr_body = result.get("pr_body") or ""
             base_for_diff = target_ref
             resolved_files = list(resolved_list) if state == "resolved" else []
             summary_text = summary
@@ -526,7 +532,7 @@ def main() -> int:
         )
         return 0
     except (TaskError, GitHubError, Exception) as exc:  # noqa: BLE001
-        print(f"task failed: {exc}", file=sys.stderr)
+        print(f"task failed: {redact_secrets(str(exc))}", file=sys.stderr)
         comment(f"Task failed: {exc}" + (f"\nRun: {run_url_value}" if run_url_value else ""))
         return 1
     finally:
