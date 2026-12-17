@@ -38,6 +38,12 @@ class FakeGitHub:
     def post_comment(self, number, body):
         self.comments.append(body)
 
+    def update_comment(self, comment_id, body):
+        for comment in self.issue_comments:
+            if comment.get("id") == comment_id:
+                comment["body"] = body
+                return
+
 
 class PrepareTests(unittest.TestCase):
     def setUp(self):
@@ -142,10 +148,12 @@ class PrepareTests(unittest.TestCase):
         bob_marker = prepare._encode_queue_marker(12, ["release-2.1"], "bob")
         issue_comments = [
             {
+                "id": 21,
                 "user": {"login": "github-actions[bot]", "type": "Bot"},
                 "body": f"Cherry-pick queued.\n\n{alice_marker}",
             },
             {
+                "id": 22,
                 "user": {"login": "github-actions[bot]", "type": "Bot"},
                 "body": f"Cherry-pick queued.\n\n{bob_marker}",
             },
@@ -161,6 +169,11 @@ class PrepareTests(unittest.TestCase):
         self.assertEqual(out["targets"], "release-2.0")
         self.assertTrue(any("release-2.1" in c for c in gh.comments))
         self.assertTrue(any("cannot cherry-pick into main" in c for c in gh.comments))
+        self.assertNotIn("repo-agent-queue:", issue_comments[0]["body"])
+        self.assertNotIn("repo-agent-queue:", issue_comments[1]["body"])
+        os.remove(self.output_path)
+        self.assertEqual(self.run_prepare(gh), 0)
+        self.assertEqual(self.outputs(), {})
 
     def test_merge_event_transient_error_posts_and_fails(self):
         pr = {
@@ -174,7 +187,9 @@ class PrepareTests(unittest.TestCase):
         marker = prepare._encode_queue_marker(11, ["release-2.0"], "alice")
         gh = FakeGitHub(
             permission={"alice": "write"},
-            comments=[{"user": {"login": "github-actions[bot]", "type": "Bot"}, "body": marker}],
+            comments=[
+                {"id": 21, "user": {"login": "github-actions[bot]", "type": "Bot"}, "body": marker}
+            ],
         )
         with mock.patch.object(prepare, "GitHub", return_value=gh), mock.patch.object(
             prepare, "branch_exists_remote", side_effect=RuntimeError("network down")
@@ -182,7 +197,8 @@ class PrepareTests(unittest.TestCase):
             rc = prepare.main()
         self.assertEqual(rc, 1)
         self.assertEqual(self.outputs(), {})
-        self.assertTrue(any("could not run" in c for c in gh.comments))
+        self.assertTrue(any("could not verify target branch" in c for c in gh.comments))
+        self.assertIn("repo-agent-queue:", gh.issue_comments[0]["body"])
 
     def test_unauthorized_silent(self):
         self.write_event("/cherrypick release-2.0")

@@ -59,6 +59,8 @@ def _decode_queue_markers(comments: list[dict]) -> list[dict]:
                     "comment_id": data.get("comment_id"),
                     "targets": target_list,
                     "author": str(data.get("author", "")),
+                    "marker_comment_id": comment.get("id"),
+                    "marker_body": comment.get("body", ""),
                 }
             )
     return entries
@@ -68,80 +70,110 @@ def _handle_merge_event(api: GitHub, repo: str, token: str, workspace: str, pr: 
     if not pr.get("merged"):
         return 0
     number = int(pr["number"])
-    base = (pr.get("base") or {}).get("ref", "")
-    if base != "main":
-        return 0
-    head = (pr.get("head") or {}).get("ref", "")
-    entries = _decode_queue_markers(api.list_issue_comments(number))
-    if not entries:
-        return 0
-
-    targets: list[str] = []
-    skipped: list[str] = []
-    errors: list[str] = []
-    permissions: dict[str, str] = {}
-    for entry in entries:
-        author = entry["author"]
-        entry_targets = [str(t) for t in entry["targets"]]
-        if not author:
-            skipped.append(f"queued request #{entry['comment_id']}: missing author")
-            continue
-        if author not in permissions:
-            try:
-                permissions[author] = api.get_permission(author)
-            except GitHubError as exc:
-                errors.append(f"could not check permission for {author}: {exc}")
-                continue
-        if permissions[author] not in ("admin", "maintain", "write"):
-            skipped.append(
-                f"`{', '.join(entry_targets)}`: {author} no longer has write access"
-            )
-            continue
-        for target in entry_targets:
-            if target in targets:
-                continue
-            if target == "main":
-                skipped.append("`main`: cannot cherry-pick into main")
-                continue
-            if not validate_branch_name(target, workspace):
-                skipped.append(f"`{target}`: invalid branch name")
-                continue
-            if target == head:
-                skipped.append(f"`{target}`: matches this PR's head branch")
-                continue
-            try:
-                exists = branch_exists_remote(repo, token, target)
-            except Exception as exc:  # noqa: BLE001
-                errors.append(f"could not verify target branch `{target}`: {exc}")
-                continue
-            if not exists:
-                skipped.append(f"`{target}`: branch does not exist")
-                continue
-            targets.append(target)
-
-    if errors:
-        message = (
-            "Cherry-pick queued request could not run: "
-            + "; ".join(errors)
-            + "\nRe-comment `/cherrypick <target>` after the PR is merged to retry."
-        )
+    try:
+        comments = api.list_issue_comments(number)
+    except GitHubError as exc:
+        message = f"Cherry-pick queued request could not run: could not list PR comments: {exc}"
         print(message)
         try:
             api.post_comment(number, message)
-        except GitHubError as exc:
-            print(f"could not post queue error comment: {exc}", file=sys.stderr)
+        except GitHubError:
+            pass
         return 1
-    if skipped:
-        message = "Cherry-pick skipped for queued request:\n" + "\n".join(
-            f"- {item}" for item in skipped
+    entries = _decode_queue_markers(comments)
+    if not entries:
+        return 0
+    base = (pr.get("base") or {}).get("ref", "")
+    if base != "main":
+        message = (
+            f"Cherry-pick queued request skipped: PR was merged into `{base}`, not `main`."
         )
         print(message)
         try:
             api.post_comment(number, message)
         except GitHubError as exc:
             print(f"could not post queue skip comment: {exc}", file=sys.stderr)
-    if not targets:
         return 0
+    head = (pr.get("head") or {}).get("ref", "")
+    head_repo = ((pr.get("head") or {}).get("repo") or {}).get("full_name")
+
+    targets: list[str] = []
+    skipped: list[str] = []
+    errors: list[str] = []
+    permissions: dict[str, str] = {}
+    consumed_comments: set[int] = set()
+    for entry in entries:
+        author = entry["author"]
+        entry_targets = [str(t) for t in entry["targets"]]
+        entry_error = False
+        if not author:
+            skipped.append(f"queued request #{entry['comment_id']}: missing author")
+        elif author not in permissions:
+            try:
+                permissions[author] = api.get_permission(author)
+            except GitHubError as exc:
+                errors.append(f"could not check permission for {author}: {exc}")
+                entry_error = True
+        if not entry_error and author:
+            if permissions.get(author) not in ("admin", "maintain", "write"):
+                skipped.append(
+                    f"`{', '.join(entry_targets)}`: {author} no longer has write access"
+                )
+            else:
+                for target in entry_targets:
+                    if target in targets:
+                        continue
+                    if target == "main":
+                        skipped.append("`main`: cannot cherry-pick into main")
+                        continue
+                    if not validate_branch_name(target, workspace):
+                        skipped.append(f"`{target}`: invalid branch name")
+                        continue
+                    if target == head and head_repo in (None, repo):
+                        skipped.append(f"`{target}`: matches this PR's head branch")
+                        continue
+                    try:
+                        exists = branch_exists_remote(repo, token, target)
+                    except Exception as exc:  # noqa: BLE001
+                        errors.append(f"could not verify target branch `{target}`: {exc}")
+                        entry_error = True
+                        continue
+                    if not exists:
+                        skipped.append(f"`{target}`: branch does not exist")
+                        continue
+                    targets.append(target)
+        marker_id = entry.get("marker_comment_id")
+        if not entry_error and marker_id and marker_id not in consumed_comments:
+            consumed_comments.add(int(marker_id))
+            body = _QUEUE_MARKER_RE.sub("", entry.get("marker_body", "")).rstrip()
+            if body:
+                body += "\n\n"
+            body += "_(queued cherry-pick processed)_"
+            try:
+                api.update_comment(int(marker_id), body)
+            except GitHubError as exc:
+                print(f"could not mark queued comment consumed: {exc}", file=sys.stderr)
+
+    # Do not report a skip for a target that another request runs successfully.
+    skipped = [
+        line
+        for line in dict.fromkeys(skipped)
+        if not any(f"`{target}`".lower() in line.lower() for target in targets)
+    ]
+    if errors or skipped:
+        lines = ["Cherry-pick queued request report:"]
+        lines.extend(f"- ERROR: {item}" for item in errors)
+        lines.extend(f"- SKIPPED: {item}" for item in skipped)
+        if errors:
+            lines.append("Re-comment `/cherrypick <target>` after the PR is merged to retry failed targets.")
+        message = "\n".join(lines)
+        print(message)
+        try:
+            api.post_comment(number, message)
+        except GitHubError as exc:
+            print(f"could not post queue report comment: {exc}", file=sys.stderr)
+    if not targets:
+        return 1 if errors else 0
     _write_outputs(
         {
             "command": "cherrypick",
@@ -232,6 +264,7 @@ def main() -> int:
             )
             return 0
         head = (pr.get("head") or {}).get("ref", "")
+        head_repo = ((pr.get("head") or {}).get("repo") or {}).get("full_name")
         for target in command.targets:
             if target == "main":
                 _reject(api, number, "Cherry-pick skipped: cannot cherry-pick into main")
@@ -239,7 +272,7 @@ def main() -> int:
             if not validate_branch_name(target, workspace):
                 _reject(api, number, f"Cherry-pick skipped: '{target}' is not a valid branch name")
                 return 0
-            if target == head:
+            if target == head and head_repo in (None, repo):
                 _reject(
                     api,
                     number,
@@ -269,6 +302,7 @@ def main() -> int:
                     api.post_comment(number, message)
                 except GitHubError as exc:
                     print(f"could not post queued comment: {exc}", file=sys.stderr)
+                    return 1
                 return 0
             _reject(api, number, f"Cherry-pick skipped: PR #{number} is not merged.")
             return 0

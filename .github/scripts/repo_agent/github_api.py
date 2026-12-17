@@ -87,6 +87,13 @@ class GitHub:
             {"body": body},
         )
 
+    def update_comment(self, comment_id: int, body: str):
+        return self.request(
+            "PATCH",
+            f"/repos/{self.repo}/issues/comments/{comment_id}",
+            {"body": body},
+        )
+
     def create_pull(self, head: str, base: str, title: str, body: str, draft: bool = True):
         return self.request(
             "POST",
