@@ -57,7 +57,7 @@ jobs:
     if: needs.prepare.outputs.command == 'cherrypick'
     permissions: {}   # writes only through the App token
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 180
     steps:
       # A PR opened with GITHUB_TOKEN triggers no workflows, so its CI would
       # never run. contents:write lets the push through; pull-requests:write
@@ -106,9 +106,7 @@ jobs:
           git config --global --unset-all 'http.https://github.com/.extraheader' || true
 
       - name: Set up Go for repo commands
-        if: >
-          steps.backport.outputs.was_successful == 'false' &&
-          vars.AGENT_LLM_BASE_URL != '' && vars.AGENT_LLM_MODEL != ''
+        if: steps.backport.outputs.was_successful == 'false'
         continue-on-error: true
         uses: actions/setup-go@v7
         with:

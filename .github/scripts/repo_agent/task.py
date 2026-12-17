@@ -15,6 +15,7 @@ from .gitutil import (
     BOT_EMAIL,
     BOT_NAME,
     add_assisted_by_to_range,
+    allowed_lines_for_files,
     branch_exists_remote,
     changed_files,
     cherry_pick_refs_in_commits,
@@ -38,6 +39,7 @@ from .gitutil import (
     worktree_remove,
 )
 from .prompts import task_prompt
+from .resolve import _attempt
 from .util import issue_link, pr_link, run_url, run_verify_command, tail
 
 
@@ -200,7 +202,9 @@ def main() -> int:
 
         source = _source_markdown(api, number, is_pr, issue, pr, commits_to_pick)
         wt = worktree_add(workspace, base_ref)
-        available_refs = "origin/*" + (f" and origin/pr/{number}/head" if is_pr else "")
+        available_refs = "origin/*" + (
+            f" and refs/repo-agent/pr/{number}/head" if is_pr else ""
+        )
         prompt = task_prompt(
             repo=repo,
             trigger=trigger,
@@ -241,14 +245,18 @@ def main() -> int:
 
         action = result.get("action") or "task"
         resolved_files = [str(p) for p in (result.get("resolved_files") or [])]
+        summary_text = result.get("summary", "")
+        already_verified = False
         if action == "cherrypick":
             if not is_pr or not pr:
                 raise TaskError("cherry-pick action is only valid on a pull request comment")
             if not pr.get("merged_at"):
                 raise TaskError(f"PR #{number} is not merged; cannot cherry-pick")
-            pr_base = (pr.get("base") or {}).get("ref")
-            if pr_base != "main":
-                raise TaskError(f"only PRs merged into main can be cherry-picked (this one targets '{pr_base}')")
+            pr_source_base = (pr.get("base") or {}).get("ref")
+            if pr_source_base != "main":
+                raise TaskError(
+                    f"only PRs merged into main can be cherry-picked (this one targets '{pr_source_base}')"
+                )
             target = str(result.get("target_branch") or "").strip()
             if not validate_branch_name(target, workspace):
                 raise TaskError(f"agent returned an invalid target branch: {target!r}")
@@ -257,72 +265,41 @@ def main() -> int:
             head_ref = (pr.get("head") or {}).get("ref")
             if target == head_ref:
                 raise TaskError(f"target '{target}' matches this PR's head branch")
-            if not resolve_ref(workspace, f"refs/remotes/origin/{target}^{{commit}}"):
+            target_ref = f"refs/remotes/origin/{target}"
+            if not resolve_ref(workspace, f"{target_ref}^{{commit}}"):
                 raise TaskError(f"target branch '{target}' does not exist")
             if not commits_to_pick:
                 raise TaskError("could not determine commits to cherry-pick for this PR")
-            if has_tracked_changes(wt):
-                raise TaskError("agent left uncommitted tracked changes during a cherry-pick task")
-            untracked = [
-                line.strip()
-                for line in git(wt, "ls-files", "--others", "--exclude-standard").stdout.splitlines()
-                if line.strip()
-            ]
-            if untracked:
-                raise TaskError("agent left untracked files: " + ", ".join(untracked[:20]))
-            target_ref = f"refs/remotes/origin/{target}"
-            if not is_ancestor(wt, target_ref, "HEAD"):
-                raise TaskError("agent's commits are not based on the target branch")
-            refs = cherry_pick_refs_in_commits(wt, target_ref)
-            missing = [
-                sha for sha in commits_to_pick
-                if not any(ref == sha or sha.startswith(ref) or ref.startswith(sha) for ref in refs)
-                and not commit_already_applied(wt, target_ref, sha)
-            ]
-            if missing:
-                raise TaskError("cherry-pick commits are missing from the generated branch: " + ", ".join(missing))
-            added_commits = rev_list(wt, f"{target_ref}..HEAD")
-            if not added_commits:
-                raise TaskError("agent produced no cherry-pick commits")
-            if len(added_commits) > len(commits_to_pick):
-                raise TaskError("generated branch contains extra commits beyond the cherry-picks")
-            if git(wt, "rev-list", "--merges", f"{target_ref}..HEAD").stdout.strip():
-                raise TaskError("generated branch contains merge commits")
-            first_line = git(wt, "rev-list", "--reverse", "--parents", f"{target_ref}..HEAD").stdout.splitlines()[0]
-            first_parts = first_line.split()
-            target_sha = git(wt, "rev-parse", target_ref).stdout.strip()
-            if len(first_parts) < 2 or first_parts[1] != target_sha:
-                raise TaskError("agent's commits are not directly based on the target branch")
-            referenced: list[str] = []
-            for commit_sha in added_commits:
-                message = commit_message(wt, commit_sha)
-                matches = re.findall(r"\(cherry picked from commit ([0-9a-f]{7,40})\)", message)
-                if not matches:
-                    raise TaskError("generated branch contains non-cherry-pick commit: " + commit_sha)
-                ref = matches[-1]
-                matched = [
-                    sha for sha in commits_to_pick
-                    if sha == ref or sha.startswith(ref) or ref.startswith(sha)
-                ]
-                if not matched:
-                    raise TaskError("generated branch contains cherry-pick of unexpected commit: " + ref)
-                referenced.append(matched[0])
-            if len(referenced) != len(set(referenced)):
-                raise TaskError("generated branch contains duplicate cherry-pick commits")
-            expected = [
-                sha for sha in commits_to_pick
-                if not commit_already_applied(wt, target_ref, sha)
-            ]
-            if set(referenced) != set(expected) or len(referenced) != len(expected):
-                raise TaskError(
-                    "each cherry-picked source commit must map to exactly one generated commit"
-                )
-            add_assisted_by_to_range(wt, target_ref)
+            if (
+                has_tracked_changes(wt)
+                or git(wt, "ls-files", "--others", "--exclude-standard").stdout.strip()
+            ):
+                raise TaskError("agent modified files during a cherry-pick request; expected orchestration only")
+            source_title = pr.get("title") or f"PR #{number}"
+            ok, state, new_wt, summary, resolved_list = _attempt(
+                workspace,
+                repo,
+                target,
+                commits_to_pick,
+                number,
+                source_title,
+                claude_bin,
+                llm,
+                verify_command,
+                "",
+            )
+            if not ok:
+                raise TaskError(f"cherry-pick failed: {state}")
+            worktree_remove(workspace, wt)
+            wt = new_wt
             branch = f"cherrypick-{number}-to-{target}"
             pr_base = target
-            pr_title = f"[cherrypick {target}] {pr.get('title') or f'PR #{number}'}"[:256]
-            pr_body = result.get("pr_body") or result.get("summary") or ""
+            pr_title = f"[cherrypick {target}] {source_title}"[:256]
+            pr_body = result.get("pr_body") or summary or ""
             base_for_diff = target_ref
+            resolved_files = list(resolved_list) if state == "resolved" else []
+            summary_text = summary
+            already_verified = bool(verify_command)
         else:
             if not is_ancestor(wt, base_ref, "HEAD"):
                 raise TaskError("agent's commits are not based on the base branch")
@@ -369,10 +346,12 @@ def main() -> int:
         if diff_has_conflict_markers(wt, base_for_diff):
             raise TaskError("generated diff contains conflict markers")
         diff_text = git(wt, "diff", "--unified=0", f"{base_for_diff}...HEAD").stdout
-        hits = scan_secrets(diff_text)
+        incoming_refs = commits_to_pick if action == "cherrypick" else []
+        allowed = allowed_lines_for_files(wt, files, [base_for_diff, *incoming_refs])
+        hits = scan_secrets(diff_text, allowed)
         if hits:
             raise TaskError("possible secret detected in generated changes; refusing to push")
-        if verify_command:
+        if verify_command and not already_verified:
             ok, output = run_verify_command(wt, verify_command, timeout=600)
             if not ok:
                 raise TaskError(f"verification command failed:\n{tail(output, 1500)}")
@@ -404,7 +383,7 @@ def main() -> int:
             f"- Source: {source_link}",
             f"- Base branch: `{pr_base}`",
             f"- Model: `{llm.get('model', '')}`",
-            f"- Summary: {result.get('summary', '')}",
+            f"- Summary: {summary_text}",
         ])
         body_lines.append(f"- Instruction: {instruction.splitlines()[0][:500]}")
         if resolved_files and action == "cherrypick":
@@ -434,7 +413,7 @@ def main() -> int:
             raise
         html = created.get("html_url") or pr_link(repo, created.get("number", 0))
         comment(
-            f"Opened draft PR: {html}\n\nSummary: {result.get('summary', '')}"
+            f"Opened draft PR: {html}\n\nSummary: {summary_text}"
             + (f"\nRun: {run_url_value}" if run_url_value else "")
         )
         return 0

@@ -142,7 +142,7 @@ def fetch_refs(workspace: str, repo: str, token: str, pr_number: int | None = No
             workspace,
             "fetch",
             url,
-            f"+refs/pull/{pr_number}/head:refs/remotes/origin/pr/{pr_number}/head",
+            f"+refs/pull/{pr_number}/head:refs/repo-agent/pr/{pr_number}/head",
             env=env,
             check=False,
         )
@@ -237,11 +237,28 @@ def _is_diff_header(line: str) -> bool:
     )
 
 
-def scan_secrets(diff_text: str) -> list[str]:
-    added = "\n".join(
-        line[1:] for line in diff_text.splitlines()
-        if line.startswith("+") and not _is_diff_header(line)
-    )
+def allowed_lines_for_files(wt: str, files: list[str], refs: list[str]) -> set[str]:
+    allowed: set[str] = set()
+    for ref in dict.fromkeys(refs):
+        for path in files:
+            proc = git(wt, "show", f"{ref}:{path}", check=False, binary=True)
+            if proc.returncode != 0:
+                continue
+            text = proc.stdout.decode("utf-8", "ignore")
+            allowed.update(line.rstrip("\r") for line in text.splitlines())
+    return allowed
+
+
+def scan_secrets(diff_text: str, allowed_lines: set[str] | None = None) -> list[str]:
+    added_lines = []
+    for line in diff_text.splitlines():
+        if not line.startswith("+") or _is_diff_header(line):
+            continue
+        content = line[1:].rstrip("\r")
+        if allowed_lines is not None and content in allowed_lines:
+            continue
+        added_lines.append(content)
+    added = "\n".join(added_lines)
     hits = []
     for pattern in SECRET_PATTERNS:
         if pattern.search(added):

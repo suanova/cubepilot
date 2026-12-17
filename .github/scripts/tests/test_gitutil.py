@@ -50,6 +50,10 @@ class ValidationTests(GitTestBase):
         self.assertFalse(gitutil.scan_secrets("+normal code line\n+return value"))
         self.assertFalse(gitutil.scan_secrets('-token = ghp_1234567890abcdefghijklmnopqrstuvwxyz'))
         self.assertTrue(gitutil.scan_secrets('+++token = "sk-123456789012345678901234"'))
+        self.assertEqual(
+            gitutil.scan_secrets('+ghp_1234567890abcdefghijklmnopqrstuvwxyz', {"ghp_1234567890abcdefghijklmnopqrstuvwxyz"}),
+            [],
+        )
 
     def test_diff_has_conflict_markers(self):
         self.write("file.txt", "line1\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> abc\nline3\n")

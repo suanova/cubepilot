@@ -10,6 +10,7 @@ from .agent import AgentError, run_agent
 from .github_api import GitHub, GitHubError
 from .gitutil import (
     abort_cherry_pick,
+    allowed_lines_for_files,
     amend_with_assisted_by,
     branch_exists_remote,
     changed_files,
@@ -271,7 +272,8 @@ def _attempt(
         if diff_has_conflict_markers(wt, base):
             return False, "conflict markers remain in the diff", "", "", []
         diff_text = git(wt, "diff", "--unified=0", f"{base}...HEAD").stdout
-        if scan_secrets(diff_text):
+        allowed = allowed_lines_for_files(wt, files, [base, *shas])
+        if scan_secrets(diff_text, allowed):
             return False, "possible secret detected in generated changes; refusing to push", "", "", []
         if verify_command:
             ok, output = run_verify_command(wt, verify_command, timeout=600)

@@ -84,6 +84,10 @@ class ParseCommentTests(unittest.TestCase):
         cmd = parse_comment("@suanova-bot: fix the test")
         self.assertEqual(cmd.instruction, "fix the test")
 
+    def test_mention_newline_before_quoted_instruction(self):
+        cmd = parse_comment('@suanova-bot\n"fix the tests"')
+        self.assertEqual(cmd.instruction, "fix the tests")
+
     def test_mention_with_leading_whitespace(self):
         cmd = parse_comment("  @suanova-bot explain this PR")
         self.assertEqual(cmd.trigger, "mention")

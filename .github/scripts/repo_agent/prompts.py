@@ -72,9 +72,10 @@ Your job:
 2. Resolve every conflict so the incoming change is applied correctly on the target branch while
    preserving unrelated target-branch behavior.
 3. Remove all conflict markers. Do not leave partial or placeholder code.
-4. Stage nothing and do not run git commit, git cherry-pick --continue, git cherry-pick --abort,
-   git reset, or any network command. The orchestrator finishes and commits the cherry-pick.
-5. You may run local build/test commands to check the resolution.
+4. You have file read/edit/search tools only (no shell, git, or network commands). The orchestrator
+   stages, commits, and runs verification for the resolution.
+5. List every file you created or modified (repo-relative paths) in resolved_files, and remove
+   temporary/scratch files before finishing.
 
 {SAFETY_RULES}
 {RESULT_RULES}"""
@@ -121,21 +122,21 @@ SOURCE_CONTEXT_{fence}>>>
 How to act:
 - Read AGENTS.md and CLAUDE.md at the repository root (and in relevant subdirectories) if present,
   and follow repository conventions that do not conflict with the safety rules below.
+- You have file read/edit/search tools only (no shell, build, git, or network commands); the
+  orchestrator commits, validates, runs verification, and performs pushes/PRs.
 - You are in a detached worktree already based on origin/{base_branch}; remote-tracking refs
   {available_refs} are fetched.
 - For a question or explanation request: investigate and return status="answered" with the reply in answer.
   Do not change files.
 - For a general code request (for example "finish the follow-up described in the PR description"):
-  make the changes in the working tree. You may leave them uncommitted; the orchestrator commits them.
-  Set action="task", pr_title and pr_body describing the result.
+  make the changes in the working tree (leave them uncommitted; the orchestrator commits them).
+  Set action="task", pr_title and pr_body describing the result. List created or renamed files
+  (repo-relative paths) in resolved_files.
 - For a cherry-pick request ("cherry-pick this PR to branch X"):
   * Only valid for a merged PR whose base is main; otherwise return status="failed" explaining why.
-  * Set action="cherrypick" and target_branch to the requested branch name.
-  * Move the worktree to the target branch with: git reset --hard refs/remotes/origin/<target>
-  * Cherry-pick the listed source commits with -x, resolving conflicts if any, and leave the commits in
-    place. Do not push.
-  * If the target already contains the change and cherry-pick reports nothing to do, do not create an
-    empty branch: return status="answered" with a short explanation in answer/summary instead.
+  * Set action="cherrypick" and target_branch to the requested branch name; do not modify files. The
+    orchestrator performs the cherry-pick and will request conflict resolution separately if needed.
+  * If the target already contains the change, return status="answered" with a short explanation.
 - If something is ambiguous or missing, use needs_clarification instead of guessing.
 - Run local build/tests when practical and report them in verification.
 

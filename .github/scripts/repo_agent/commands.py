@@ -46,7 +46,7 @@ def _parse_quoted(text: str) -> tuple[str, str]:
 
 
 def _parse_instruction(after: str, label: str) -> str:
-    after = after.lstrip(" \t")
+    after = after.lstrip()
     if not after:
         raise CommandError(f"expected an instruction after {label}")
     if after[0] in ('"', "'"):
@@ -103,7 +103,7 @@ def parse_comment(body: str) -> Command | None:
             len(text) == len(mention) or text[len(mention)].isspace() or text[len(mention)] in (":", ",")
         ):
             after = text[len(mention) :]
-            after = after.lstrip(" \t")
+            after = after.lstrip()
             if after.startswith((":", ",")):
                 after = after[1:].lstrip(" \t")
             instruction = _parse_instruction(after, mention)

@@ -24,6 +24,18 @@ def run_verify_command(cwd: str, command: str, timeout: int = 900) -> tuple[bool
         "HOME": home,
         "LANG": "C.UTF-8",
     }
+    for key in (
+        "GOROOT",
+        "GOPATH",
+        "GOMODCACHE",
+        "GOCACHE",
+        "GOTOOLCHAIN",
+        "GOPROXY",
+        "GOSUMDB",
+        "NPM_CONFIG_CACHE",
+    ):
+        if key in os.environ:
+            env[key] = os.environ[key]
     try:
         proc = subprocess.run(
             ["sh", "-c", command],
