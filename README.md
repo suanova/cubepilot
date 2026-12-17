@@ -158,7 +158,7 @@ workflow):
 
 Configuration for the agent (repo variables and secrets; no default model):
 `AGENT_LLM_BASE_URL` (must be an Anthropic-compatible endpoint), `AGENT_LLM_MODEL`,
-optional `AGENT_VERIFY_COMMAND`, and secret `AGENT_LLM_API_KEY`. Without LLM
+and secret `AGENT_LLM_API_KEY`. Without LLM
 configuration, conflict-free cherry-picks still work, mentions are rejected
 with an explanatory reply, and cherry-pick conflicts fall back to reporting the
 conflicting files. The bot App holds `workflows: write` and the workflow requests

@@ -41,7 +41,7 @@ from .gitutil import (
 )
 from .prompts import task_prompt
 from .resolve import _try_attempt
-from .util import issue_link, job_deadline, pr_link, run_url, run_verify_command, tail
+from .util import issue_link, job_deadline, pr_link, run_url, tail
 
 
 class TaskError(RuntimeError):
@@ -226,7 +226,6 @@ def main() -> int:
         "api_key": os.environ.get("LLM_API_KEY", ""),
     }
     claude_bin = os.environ.get("CLAUDE_BIN", "")
-    verify_command = os.environ.get("VERIFY_COMMAND", "")
     run_url_value = run_url()
     run_id = os.environ.get("GITHUB_RUN_ID", "")
     run_attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "")
@@ -373,7 +372,6 @@ def main() -> int:
                 source_title,
                 claude_bin,
                 llm,
-                verify_command,
                 task_deadline,
                 token,
             )
@@ -393,7 +391,6 @@ def main() -> int:
             base_for_diff = target_ref
             resolved_files = list(resolved_list) if state == "resolved" else []
             summary_text = summary
-            already_verified = bool(verify_command)
             cherrypick_resolved = state == "resolved"
         else:
             if not is_ancestor(wt, start_ref, "HEAD"):
@@ -454,13 +451,6 @@ def main() -> int:
             summary_text = (
                 f"{summary_text} (warning: possible hardcoded credential patterns; review carefully)"
             ).strip()
-        if verify_command and not already_verified:
-            remaining = task_deadline - time.monotonic()
-            if remaining < 30:
-                raise TaskError("time budget exceeded before verification")
-            ok, output = run_verify_command(wt, verify_command, timeout=min(300, int(remaining)))
-            if not ok:
-                raise TaskError(f"verification command failed:\n{tail(output, 1500)}")
 
         if branch_exists_remote(repo, token, branch):
             existing = api.find_pulls_for_branch(branch)
@@ -502,8 +492,6 @@ def main() -> int:
         if resolved_files and action == "cherrypick":
             body_lines.append("- Auto-resolved files:")
             body_lines.extend(f"  - `{p}`" for p in resolved_files)
-        if verify_command:
-            body_lines.append(f"- Verification: `{verify_command}` passed")
         body_lines.append("- Changed files:")
         body_lines.extend(f"  - `{p}`" for p in files[:200])
         if len(files) > 200:

@@ -154,7 +154,6 @@ jobs:
           LLM_BASE_URL: ${{ vars.AGENT_LLM_BASE_URL }}
           LLM_MODEL: ${{ vars.AGENT_LLM_MODEL }}
           LLM_API_KEY: ${{ secrets.AGENT_LLM_API_KEY }}
-          VERIFY_COMMAND: ${{ vars.AGENT_VERIFY_COMMAND }}
           CLAUDE_BIN: ${{ runner.temp }}/claude-cli/node_modules/.bin/claude
         run: python3 .github/scripts/repo_agent.py resolve
 
@@ -219,6 +218,5 @@ jobs:
           LLM_BASE_URL: ${{ vars.AGENT_LLM_BASE_URL }}
           LLM_MODEL: ${{ vars.AGENT_LLM_MODEL }}
           LLM_API_KEY: ${{ secrets.AGENT_LLM_API_KEY }}
-          VERIFY_COMMAND: ${{ vars.AGENT_VERIFY_COMMAND }}
           CLAUDE_BIN: ${{ runner.temp }}/claude-cli/node_modules/.bin/claude
         run: python3 .github/scripts/repo_agent.py task

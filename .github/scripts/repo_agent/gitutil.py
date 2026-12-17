@@ -44,7 +44,7 @@ SECRET_MULTILINE_PATTERNS = [
     ),
 ]
 _YAML_KEY_RE = re.compile(
-    r"""(?i)^[ \t]*(?:-[ \t]+)?["']?[A-Za-z0-9_\-]*""" + _KEY_CORE + r"""["']?[ \t]*:"""
+    r"""(?i)^[ \t]*(?:-[ \t]+)?["']?[A-Za-z0-9_./\-]*""" + _KEY_CORE + r"""["']?[ \t]*:"""
 )
 _KEY_ASSIGN_RE = re.compile(r"""(?i:[\"']?(?:""" + _KEY_NAMES + r""")[\"']?)[ \t]*[:=][ \t]*""")
 _TQ_D = chr(34) * 3
@@ -623,11 +623,13 @@ def redact_secrets(text: str) -> str:
         if yaml_match:
             rest = _strip_yaml_prefix(stripped_line[yaml_match.end() :].strip())
             unterminated, quote_delim, quote_escaped = _quote_state(rest)
+            is_flow = rest.startswith(("{", "["))
             block_like = (
                 rest == ""
                 or rest.startswith(("|", ">"))
                 or unterminated
                 or rest.startswith("#")
+                or is_flow
                 or bool(re.fullmatch(r"[&!]\S*", rest))
             )
             if block_like:
@@ -639,14 +641,27 @@ def redact_secrets(text: str) -> str:
                 )
                 newline = line[len(stripped_line) :]
                 out.append(prefix + "[REDACTED]" + newline)
-                key_col = len(prefix)
+                indent = line[: len(line) - len(line.lstrip(" \t"))]
+                key_col = len(indent) + (
+                    2 if stripped_line[len(indent) :].startswith("- ") else 0
+                )
                 is_block_scalar = rest.startswith(("|", ">"))
+                flow_depth = (
+                    sum(rest.count(ch) for ch in "{[" ) - sum(rest.count(ch) for ch in "}]")
+                    if is_flow
+                    else 0
+                )
                 quote = quote_delim if unterminated else None
                 escaped_state = quote_escaped
                 j = i + 1
                 while j < len(lines):
                     nxt = lines[j]
                     nxt_newline = nxt[len(nxt.rstrip("\r\n")) :]
+                    if flow_depth > 0:
+                        out.append("[REDACTED]" + nxt_newline)
+                        flow_depth += sum(nxt.count(ch) for ch in "{[") - sum(nxt.count(ch) for ch in "}]")
+                        j += 1
+                        continue
                     if quote is not None:
                         out.append("[REDACTED]" + nxt_newline)
                         closed, _ = _scan_quote_line(nxt, quote, False)
@@ -766,7 +781,7 @@ def is_ignored(wt: str, path: str) -> bool:
 
 
 def changed_files(wt: str, base_ref: str) -> list[str]:
-    proc = git(wt, "diff", "--name-only", "-z", f"{base_ref}...HEAD")
+    proc = git(wt, "diff", "--name-only", "--no-renames", "-z", f"{base_ref}...HEAD")
     return split_z(proc.stdout)
 
 
@@ -907,11 +922,15 @@ def pr_commits_for_cherrypick(api, workspace: str, pr: dict) -> list[str]:
     parents_line = git(workspace, "rev-list", "--parents", "-n", "1", merge_sha).stdout.strip()
     parents = parents_line.split()[1:]
     if len(parents) > 1:
-        out = git(workspace, "rev-list", "--reverse", "--no-merges", f"{merge_sha}^1..{merge_sha}^2").stdout
-        merge_commits = [line.strip() for line in out.splitlines() if line.strip()]
-        if merge_commits:
-            return merge_commits
-        raise GitError("merged PR contains only merge commits; cherry-pick it manually")
+        out_lines = git(workspace, "rev-list", "--parents", f"{merge_sha}^1..{merge_sha}^2").stdout.splitlines()
+        if any(len(line.split()) > 2 for line in out_lines):
+            raise GitError("PR branch contains merge commits; cherry-pick it manually")
+        merge_commits = [
+            line.split()[0] for line in out_lines if line.strip()
+        ]
+        if not merge_commits:
+            raise GitError("merged PR contains only merge commits; cherry-pick it manually")
+        return list(reversed(merge_commits))
 
     pull_commit_count = int(pr.get("commits") or 0)
     if pull_commit_count <= 1:

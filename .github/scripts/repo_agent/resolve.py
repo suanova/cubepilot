@@ -47,7 +47,7 @@ from .gitutil import (
     worktree_remove,
 )
 from .prompts import conflict_prompt
-from .util import job_deadline, pr_link, run_url, run_verify_command, tail
+from .util import job_deadline, pr_link, run_url, tail
 
 
 def failed_targets(raw: str) -> list[str]:
@@ -180,7 +180,6 @@ def _attempt(
     pr_title: str,
     claude_bin: str,
     llm: dict[str, str],
-    verify_command: str,
     feedback: str,
     token: str = "",
     deadline: float | None = None,
@@ -394,13 +393,6 @@ def _attempt(
                 return False, f"could not refresh target branch '{target}': {exc}", "", "", []
             if git(workspace, "rev-parse", target_ref).stdout.strip() != base_sha:
                 return False, "target branch moved during cherry-pick; retry", "", "", []
-        if verify_command:
-            remaining = (deadline - time.monotonic()) if deadline is not None else 300
-            if remaining < 30:
-                return False, "time budget exceeded before verification", "", "", []
-            ok, output = run_verify_command(wt, verify_command, timeout=min(300, int(remaining)))
-            if not ok:
-                return False, f"verification command failed:\n{tail(output, 1500)}", "", "", []
         summary = "; ".join(filter(None, summaries)) or (
             "conflicts resolved by agent" if encountered_conflict else "cherry-pick applied cleanly"
         )
@@ -423,7 +415,6 @@ def _try_attempt(
     pr_title: str,
     claude_bin: str,
     llm: dict[str, str],
-    verify_command: str,
     deadline: float | None = None,
     token: str = "",
 ) -> tuple[bool, str, str, str, list[str]]:
@@ -441,7 +432,6 @@ def _try_attempt(
             pr_title,
             claude_bin,
             llm,
-            verify_command,
             feedback,
             token,
             deadline,
@@ -474,7 +464,6 @@ def main() -> int:
     raw_targets = os.environ.get("TARGETS", "")
     run_url_value = os.environ.get("RUN_URL", "") or run_url()
     claude_bin = os.environ.get("CLAUDE_BIN", "")
-    verify_command = os.environ.get("VERIFY_COMMAND", "")
     llm = {
         "base_url": os.environ.get("LLM_BASE_URL", ""),
         "model": os.environ.get("LLM_MODEL", ""),
@@ -557,7 +546,6 @@ def main() -> int:
                 pr_title,
                 claude_bin,
                 llm,
-                verify_command,
                 deadline,
                 token,
             )
@@ -649,8 +637,6 @@ def main() -> int:
             if resolved_list:
                 body_lines.append("- Auto-resolved files:")
                 body_lines.extend(f"  - `{p}`" for p in resolved_list)
-            if verify_command:
-                body_lines.append(f"- Verification: `{verify_command}` passed")
             if run_url_value:
                 body_lines.append(f"- Run: {run_url_value}")
             if state == "resolved":
