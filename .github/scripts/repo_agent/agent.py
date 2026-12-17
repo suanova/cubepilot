@@ -168,6 +168,7 @@ def run_agent(
         "--strict-mcp-config",
         "--no-session-persistence",
         "--restricted",
+        "--safe-mode",
     ]
     proc = None
     try:

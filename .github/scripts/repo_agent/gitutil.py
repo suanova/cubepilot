@@ -17,7 +17,7 @@ _KEY_CORE = (
     r"(?:api[_-]?keys?|secret[_-]?keys?|private[_-]?keys?|signing[_-]?keys?"
     r"|secrets?|tokens?|passwords?|passwds?)"
 )
-_KEY_SUFFIX = r"(?:[./][A-Za-z0-9_\-]+)*"
+_KEY_SUFFIX = r"(?:[._/\-][A-Za-z0-9_\-]+)*"
 _KEY_FULL = _KEY_CORE + _KEY_SUFFIX
 _KEY_NAMES = r"(?<![A-Za-z0-9_\-])[A-Za-z0-9_\-]*" + _KEY_FULL
 HIGH_CONFIDENCE_PATTERNS = [
@@ -26,6 +26,7 @@ HIGH_CONFIDENCE_PATTERNS = [
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----"),
     re.compile(r"AKIA[0-9A-Z]{16}"),
     re.compile(r"\bsk-[A-Za-z0-9_\-]{20,}\b"),
+    re.compile(r"(?i:authorization[ \t]*:[ \t]*bearer[ \t]+[A-Za-z0-9._~+/=-]{20,})"),
 ]
 _KEY_PREFIX = r"(?i:[\"']?(?:" + _KEY_NAMES + r")[\"']?)[ \t]*[:=][ \t]*"
 _VALUE_TOKEN = r"[A-Za-z0-9_\-+/=.~%]"
@@ -179,15 +180,47 @@ def fetch_branch(workspace: str, repo: str, token: str, branch: str) -> None:
     )
 
 
-def snapshot_git_pointer(wt: str) -> bytes | None:
+def _worktree_gitdir(wt: str) -> str | None:
     path = os.path.join(wt, ".git")
     try:
-        if os.path.isfile(path):
-            with open(path, "rb") as fh:
-                return fh.read()
+        if not os.path.isfile(path):
+            return None
+        with open(path, encoding="utf-8") as fh:
+            content = fh.read().strip()
     except OSError:
         return None
-    return None
+    if not content.startswith("gitdir:"):
+        return None
+    target = content[len("gitdir:") :].strip()
+    if not os.path.isabs(target):
+        target = os.path.normpath(os.path.join(wt, target))
+    return target
+
+
+def snapshot_git_pointer(wt: str) -> bytes | None:
+    import hashlib
+
+    digest = hashlib.sha256()
+    pointer = os.path.join(wt, ".git")
+    try:
+        if os.path.isfile(pointer):
+            with open(pointer, "rb") as fh:
+                digest.update(fh.read())
+        else:
+            return None
+    except OSError:
+        return None
+    gitdir = _worktree_gitdir(wt)
+    if gitdir:
+        for name in ("HEAD", "config", "index", "packed-refs"):
+            full = os.path.join(gitdir, name)
+            if os.path.isfile(full):
+                try:
+                    with open(full, "rb") as fh:
+                        digest.update(name.encode() + b"\0" + fh.read())
+                except OSError:
+                    pass
+    return digest.digest()
 
 
 def git_pointer_changed(wt: str, snapshot: bytes | None) -> bool:
@@ -620,20 +653,36 @@ def _strip_yaml_prefix(rest: str) -> str:
     return rest
 
 
+def _is_inside_quotes(line: str, pos: int) -> bool:
+    quote: str | None = None
+    escaped = False
+    idx = 0
+    while idx < pos and idx < len(line):
+        ch = line[idx]
+        if quote:
+            if quote == '"' and escaped:
+                escaped = False
+            elif quote == '"' and ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+        elif ch == "#" and (idx == 0 or line[idx - 1] in " \t"):
+            return False
+        elif ch in ('"', "'"):
+            quote = ch
+        idx += 1
+    return quote is not None
+
+
 def _redact_line_secrets(line: str) -> str:
     newline = line[len(line.rstrip("\r\n")):]
     for match in _KEY_ASSIGN_RE.finditer(line):
+        if _is_inside_quotes(line, match.end()):
+            continue
         rest = _strip_yaml_prefix(line[match.end():].strip())
-        if not rest or rest.startswith("("):
+        if not rest:
             continue
-        quote_delim = next((d for d in (_TQ_D, _TQ_S, '"', "'") if rest.startswith(d)), "")
-        if quote_delim:
-            _, value = _scan_quoted(rest, quote_delim)
-            if len(value) >= 24:
-                return line[: match.start()] + "[REDACTED]" + newline
-            continue
-        token = rest.split()[0].rstrip(",;}")
-        if len(token) >= 24 and "(" not in token:
+        if re.search(r"""["'][^"'\n]{24,}["']|[A-Za-z0-9_\-+/=.~%]{24,}""", rest):
             return line[: match.start()] + "[REDACTED]" + newline
     return line
 
@@ -730,7 +779,7 @@ def redact_secrets(text: str) -> str:
                 i = j
                 continue
         assign = _KEY_ASSIGN_RE.search(line)
-        if assign:
+        if assign and not _is_inside_quotes(line, assign.end()):
             rest = _strip_yaml_prefix(line[assign.end() :].strip())
             if rest.startswith(("{", "[")):
                 newline = line[len(stripped_line) :]
