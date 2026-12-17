@@ -10,7 +10,7 @@ import sys
 
 from .commands import CHERRYPICK_COMMANDS, CommandError, parse_comment
 from .github_api import GitHub, GitHubError
-from .gitutil import branch_exists_remote, validate_branch_name
+from .gitutil import branch_exists_remote, is_main_or_release_branch, validate_branch_name
 
 
 def _write_outputs(values: dict[str, str]) -> None:
@@ -119,9 +119,10 @@ def _handle_merge_event(api: GitHub, repo: str, token: str, workspace: str, pr: 
     if not entries:
         return 0
     base = (pr.get("base") or {}).get("ref", "")
-    if base != "main":
+    if not is_main_or_release_branch(base):
         message = (
-            f"Cherry-pick queued request skipped: PR was merged into `{base}`, not `main`."
+            f"Cherry-pick queued request skipped: PR was merged into `{base}`, "
+            "not `main` or a `release-*` branch."
         )
         print(message)
         try:
@@ -163,11 +164,11 @@ def _handle_merge_event(api: GitHub, repo: str, token: str, workspace: str, pr: 
                 for target in entry_targets:
                     if target in targets:
                         continue
-                    if target == "main":
-                        skipped.append("`main`: cannot cherry-pick into main")
-                        continue
                     if not validate_branch_name(target, workspace):
                         skipped.append(f"`{target}`: invalid branch name")
+                        continue
+                    if target == base:
+                        skipped.append(f"`{target}`: cannot cherry-pick into the PR's base branch")
                         continue
                     if target == head:
                         skipped.append(f"`{target}`: matches this PR's head branch")
@@ -313,20 +314,25 @@ def main() -> int:
             _reject(api, number, f"Cherry-pick skipped: could not load PR #{number}: {exc}")
             return 0
         base = (pr.get("base") or {}).get("ref", "")
-        if base != "main":
+        if not is_main_or_release_branch(base):
             _reject(
                 api,
                 number,
-                f"Cherry-pick skipped: only PRs merged into main can be cherry-picked (this one targets '{base}').",
+                f"Cherry-pick skipped: only PRs merged into main or a release-* branch can be "
+                f"cherry-picked (this one targets '{base}').",
             )
             return 0
         head = (pr.get("head") or {}).get("ref", "")
         for target in command.targets:
-            if target == "main":
-                _reject(api, number, "Cherry-pick skipped: cannot cherry-pick into main")
-                return 0
             if not validate_branch_name(target, workspace):
                 _reject(api, number, f"Cherry-pick skipped: '{target}' is not a valid branch name")
+                return 0
+            if target == base:
+                _reject(
+                    api,
+                    number,
+                    f"Cherry-pick skipped: cannot cherry-pick into the PR's base branch '{base}'",
+                )
                 return 0
             if target == head:
                 _reject(

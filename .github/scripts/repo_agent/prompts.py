@@ -133,7 +133,8 @@ How to act:
   Set action="task", pr_title and pr_body describing the result. List created or renamed files
   (repo-relative paths) in resolved_files.
 - For a cherry-pick request ("cherry-pick this PR to branch X"):
-  * Only valid for a merged PR whose base is main; otherwise return status="failed" explaining why.
+  * Only valid for a merged PR whose base is main or a release-* branch; otherwise return status="failed" explaining why.
+  * The target may be main or another existing branch, but not the PR's base or head branch.
   * Set action="cherrypick" and target_branch to the requested branch name; do not modify files. The
     orchestrator performs the cherry-pick and resolves conflicts automatically if needed.
   * If the target already contains the change, return status="answered" with a short explanation.
