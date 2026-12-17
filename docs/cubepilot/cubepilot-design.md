@@ -85,7 +85,7 @@ flowchart TB
 ## 2.1 请求路径
 
 1. Portal 通过 OIDC 认证，向 Service 发送消息。
-2. Service 定位用户实例；不存在或不健康时由 Instance Manager 拉起。
+2. Service 定位用户实例；不存在或不健康时由 Instance Manager 创建/更新 AgentInstance 并等待就绪，Pod 的创建与自愈由 operator 负责。
 3. Service 调用 `AgentRuntime.chat` 并转发统一事件流。
 4. Runtime 加载 skill，需要工具时经 exec 执行 kubectl（写操作命中简单 HITL 规则即确认）。
 5. RBAC 是最终授权边界，无权限被 API Server 拒绝，返回结构化结果。
@@ -373,7 +373,7 @@ interface AgentRuntime {
 
 Go 实现中的完整 `AgentRuntime` 组合 `LiveTurnRunner`、`OneShotRunner` 与 `SessionReader` 三个语义面；新增 runtime 只需实现该完整契约，不依赖 OpenClaw 协议。传输按交互语义而非“形式统一”选择：Portal 交互聊天由 OpenClaw adapter 通过 gateway protocol WebSocket 发起并订阅，文本、工具事件、确认和终态共用同一有序实时通道；定时任务是只需要最终结果的 one-shot 调用，保留 OpenAI-compatible HTTP/SSE；session 列表与历史是无状态只读查询，保留 HTTP。生命周期由 operator/K8s 负责；OpenClaw 进程负责对话/规划/汇总、加载 skill、exec kubectl（§5）。
 
-**配置注入**：resolve 在服务侧，落盘在 Pod 侧，两端只有一个契约——`ResolvedAgentConfig`。
+**配置注入**：resolve 在服务侧，落盘在 Pod 侧；resolved config 只有一个契约 `ResolvedAgentConfig`，渲染后的网关配置与 skill tar 作为独立载荷经 internal API 一并提供。
 
 - **operator**：创建、更新、自愈 Pod / Service / PVC 与每用户身份，并从 AgentTemplate 渲染共享的网关配置 Secret（providers、模型白名单、网关 token）。
 - **CubePilot Service**：`Instance Manager → resolver` 把 AgentTemplate + AgentInstance + Skill 合并成不可变 `ResolvedAgentConfig`，连同渲染好的网关配置与 skill tar 一起挂在 internal API 上（`/internal/agents/{user}/config`、`/internal/gateway/config/{user}`、`/internal/skills/{name}/tar`），仅集群内可达。
