@@ -17,7 +17,7 @@ _KEY_CORE = (
     r"(?:api[_-]?keys?|secret[_-]?keys?|private[_-]?keys?|signing[_-]?keys?"
     r"|secrets?|tokens?|passwords?|passwds?)"
 )
-_KEY_NAMES = r"(?<![A-Za-z0-9_\-])[A-Za-z0-9_\-]*" + _KEY_CORE
+_KEY_NAMES = r"(?<![A-Za-z0-9_/?&=.-])[A-Za-z0-9_\-]*" + _KEY_CORE
 HIGH_CONFIDENCE_PATTERNS = [
     re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"),
     re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
@@ -515,43 +515,71 @@ def _redact_pem(text: str) -> str:
     return "".join(out)
 
 
-def _scan_quoted(rest: str, delim: str) -> tuple[bool, str]:
-    body = rest[len(delim) :]
+def _scan_quote_line(line: str, delim: str, escaped: bool = False) -> tuple[bool, bool]:
     if len(delim) == 3:
-        idx = body.find(delim)
-        if idx == -1:
-            return False, body
-        return True, body[:idx]
+        return delim in line, False
     if delim == '"':
         idx = 0
-        escaped = False
-        while idx < len(body):
-            ch = body[idx]
+        while idx < len(line):
+            ch = line[idx]
             if escaped:
                 escaped = False
             elif ch == "\\":
                 escaped = True
             elif ch == '"':
-                return True, body[:idx]
+                return True, False
             idx += 1
-        return False, body
+        return False, escaped
     idx = 0
-    while idx < len(body):
-        if body[idx] == "'":
-            if idx + 1 < len(body) and body[idx + 1] == "'":
+    while idx < len(line):
+        if line[idx] == "'":
+            if idx + 1 < len(line) and line[idx + 1] == "'":
                 idx += 2
                 continue
-            return True, body[:idx]
+            return True, False
         idx += 1
-    return False, body
+    return False, False
 
 
-def _quote_state(rest: str) -> tuple[bool, str]:
+def _scan_quoted(rest: str, delim: str) -> tuple[bool, str]:
+    body = rest[len(delim) :]
+    closed, _ = _scan_quote_line(body, delim, False)
+    if not closed:
+        return False, body
+    idx = body.find(delim) if len(delim) == 3 else None
+    if idx is None:
+        if delim == '"':
+            escaped = False
+            pos = 0
+            while pos < len(body):
+                ch = body[pos]
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    idx = pos
+                    break
+                pos += 1
+        else:
+            pos = 0
+            while pos < len(body):
+                if body[pos] == "'":
+                    if pos + 1 < len(body) and body[pos + 1] == "'":
+                        pos += 2
+                        continue
+                    idx = pos
+                    break
+                pos += 1
+    return True, body[: idx or 0]
+
+
+def _quote_state(rest: str) -> tuple[bool, str, bool]:
     for delim in (_TQ_D, _TQ_S, '"', "'"):
         if rest.startswith(delim):
-            closed, _ = _scan_quoted(rest, delim)
-            return (not closed), delim
-    return False, ""
+            closed, escaped_end = _scan_quote_line(rest[len(delim) :], delim, False)
+            return (not closed), delim, escaped_end
+    return False, "", False
 
 
 def _strip_yaml_prefix(rest: str) -> str:
@@ -594,7 +622,7 @@ def redact_secrets(text: str) -> str:
         yaml_match = _YAML_KEY_RE.match(stripped_line)
         if yaml_match:
             rest = _strip_yaml_prefix(stripped_line[yaml_match.end() :].strip())
-            unterminated, quote_delim = _quote_state(rest)
+            unterminated, quote_delim, quote_escaped = _quote_state(rest)
             block_like = (
                 rest == ""
                 or rest.startswith(("|", ">"))
@@ -613,13 +641,14 @@ def redact_secrets(text: str) -> str:
                 out.append(prefix + "[REDACTED]" + newline)
                 key_col = len(prefix)
                 quote = quote_delim if unterminated else None
+                escaped_state = quote_escaped
                 j = i + 1
                 while j < len(lines):
                     nxt = lines[j]
                     nxt_newline = nxt[len(nxt.rstrip("\r\n")) :]
                     if quote is not None:
                         out.append("[REDACTED]" + nxt_newline)
-                        closed, _ = _scan_quoted(nxt.lstrip(), quote)
+                        closed, escaped_state = _scan_quote_line(nxt, quote, escaped_state)
                         if closed:
                             j += 1
                             break
@@ -630,7 +659,16 @@ def redact_secrets(text: str) -> str:
                         j += 1
                         continue
                     nxt_indent = len(nxt) - len(nxt.lstrip(" \t"))
-                    if nxt_indent == key_col and nxt.lstrip(" \t").startswith("- "):
+                    nxt_body = nxt.lstrip(" \t").rstrip("\r\n")
+                    if nxt_indent == key_col and nxt_body.startswith("#"):
+                        out.append(nxt)
+                        j += 1
+                        continue
+                    if nxt_indent == key_col and nxt_body == "-":
+                        out.append(nxt)
+                        j += 1
+                        continue
+                    if nxt_indent == key_col and nxt_body.startswith("- "):
                         out.append(nxt[:nxt_indent] + "[REDACTED]" + nxt_newline)
                         j += 1
                         continue
@@ -643,16 +681,17 @@ def redact_secrets(text: str) -> str:
         assign = _KEY_ASSIGN_RE.search(line)
         if assign:
             rest = _strip_yaml_prefix(line[assign.end() :].strip())
-            unterminated, quote_delim = _quote_state(rest)
+            unterminated, quote_delim, quote_escaped = _quote_state(rest)
             if unterminated:
                 newline = line[len(stripped_line) :]
                 out.append(line[: assign.start()] + "[REDACTED]" + newline)
+                escaped_state = quote_escaped
                 j = i + 1
                 while j < len(lines):
                     nxt = lines[j]
                     nxt_newline = nxt[len(nxt.rstrip("\r\n")) :]
                     out.append("[REDACTED]" + nxt_newline)
-                    closed, _ = _scan_quoted(nxt.lstrip(), quote_delim)
+                    closed, escaped_state = _scan_quote_line(nxt, quote_delim, escaped_state)
                     if closed:
                         j += 1
                         break

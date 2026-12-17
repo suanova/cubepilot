@@ -17,7 +17,6 @@ from .gitutil import (
     allowed_lines_for_files,
     branch_exists_remote,
     changed_files,
-    commit_already_applied,
     delete_remote_branch,
     diff_has_conflict_markers,
     fetch_refs,
@@ -364,11 +363,6 @@ def main() -> int:
                 link = pr_link(repo, existing[0]["number"]) if existing else f"`{branch}`"
                 comment(f"Task result not pushed: branch `{branch}` already exists. See {link}.")
                 return 0
-            if all(commit_already_applied(wt, target_ref, sha) for sha in commits_to_pick):
-                comment(
-                    f"Cherry-pick not needed: the change from #{number} is already present on `{target}`."
-                )
-                return 0
             source_title = pr.get("title") or f"PR #{number}"
             ok, state, new_wt, summary, resolved_list = _try_attempt(
                 workspace,
@@ -384,6 +378,11 @@ def main() -> int:
                 token,
             )
             if not ok:
+                if "nothing to cherry-pick" in state:
+                    comment(
+                        f"Cherry-pick not needed: the change from #{number} is already present on `{target}`."
+                    )
+                    return 0
                 raise TaskError(f"cherry-pick failed: {state}")
             worktree_remove(workspace, wt)
             wt = new_wt

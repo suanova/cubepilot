@@ -496,7 +496,7 @@ def main() -> int:
         try:
             shas = shas_from_action_comment(api, pr_number, run_url_value)
         except Exception as exc:  # noqa: BLE001
-            print(f"could not read action comment: {exc}; resolving commits from PR")
+            print(f"could not read action comment: {redact_secrets(str(exc))}; resolving commits from PR")
             shas = []
         pr = api.get_pull(pr_number)
         pr_title = pr.get("title") or f"PR #{pr_number}"
@@ -504,7 +504,7 @@ def main() -> int:
             print("no commit list in action comment; resolving commits from PR")
             shas = pr_commits_for_cherrypick(api, workspace, pr)
     except Exception as exc:  # noqa: BLE001
-        print(f"could not prepare cherry-pick resolution: {exc}", file=sys.stderr)
+        print(f"could not prepare cherry-pick resolution: {redact_secrets(str(exc))}", file=sys.stderr)
         message = f"Cherry-pick conflict resolution could not start: {redact_secrets(str(exc))}"
         if run_url_value:
             message += f"\nRun: {run_url_value}"
