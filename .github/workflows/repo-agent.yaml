@@ -78,6 +78,7 @@ jobs:
           repositories: cubepilot
           permission-contents: write
           permission-pull-requests: write
+          permission-workflows: write
 
       # git push authenticates through the checkout credentials, not the
       # action's github_token, so the App token has to go here too.
@@ -175,6 +176,7 @@ jobs:
           repositories: cubepilot
           permission-contents: write
           permission-pull-requests: write
+          permission-workflows: write
 
       - uses: actions/checkout@v7
         with:
