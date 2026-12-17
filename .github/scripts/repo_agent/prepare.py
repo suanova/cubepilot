@@ -216,7 +216,7 @@ def _handle_merge_event(api: GitHub, repo: str, token: str, workspace: str, pr: 
             "trigger": "cherrypick",
             "targets": " ".join(targets),
             "instruction_b64": "",
-            "base_branch": "main",
+            "base_branch": base,
         }
     )
     # Dispatch is deferred to the cherrypick job; its cleanup step consumes the markers.
@@ -374,7 +374,7 @@ def main() -> int:
                 "trigger": "cherrypick",
                 "targets": " ".join(command.targets),
                 "instruction_b64": "",
-                "base_branch": "main",
+                "base_branch": base,
             }
         )
         return 0
