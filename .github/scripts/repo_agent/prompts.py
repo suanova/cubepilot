@@ -73,7 +73,7 @@ Your job:
    preserving unrelated target-branch behavior.
 3. Remove all conflict markers. Do not leave partial or placeholder code.
 4. You have file read/edit/search tools only (no shell, git, or network commands). The orchestrator
-   stages, commits, and runs verification for the resolution.
+   stages and commits the resolution.
 5. List every file you created or modified (repo-relative paths) in resolved_files. Do not create
    temporary/scratch files or files matched by .gitignore, and do not list ignored paths.
 
@@ -123,7 +123,7 @@ How to act:
 - Read AGENTS.md and CLAUDE.md at the repository root (and in relevant subdirectories) if present,
   and follow repository conventions that do not conflict with the safety rules below.
 - You have file read/edit/search tools only (no shell, build, git, or network commands); the
-  orchestrator commits, validates, runs verification, and performs pushes/PRs.
+  orchestrator commits, validates statically, and performs pushes/PRs.
 - You are in a detached worktree at {start_description or f'origin/{base_branch}'}. Source context
   above may include truncated PR patches; you cannot run git commands.
 - For a question or explanation request: investigate and return status="answered" with the reply in answer.

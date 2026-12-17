@@ -487,9 +487,11 @@ def _flow_scan_line(
                 escaped = True
             elif ch == quote:
                 quote = None
-        elif ch == "#":
+        elif ch == "#" and (idx == 0 or line[idx - 1] in " \t"):
             break
-        elif ch in ('"', "'"):
+        elif ch in ('"', "'") and (
+            idx == 0 or line[idx - 1] in " \t:[{,"
+        ):
             quote = ch
         elif ch in "{[":
             depth += 1
@@ -670,9 +672,12 @@ def redact_secrets(text: str) -> str:
                 out.append(prefix + "[REDACTED]" + newline)
                 indent = line[: len(line) - len(line.lstrip(" \t"))]
                 after_indent = stripped_line[len(indent) :]
-                key_col = len(indent) + (
-                    len(after_indent) - len(after_indent.lstrip(" \t-"))
-                )
+                key_col = len(indent)
+                if after_indent.startswith("-") and (
+                    len(after_indent) == 1 or after_indent[1] in " \t"
+                ):
+                    rest_after_dash = after_indent[1:]
+                    key_col += 1 + len(rest_after_dash) - len(rest_after_dash.lstrip(" \t"))
                 is_block_scalar = rest.startswith(("|", ">"))
                 flow_depth, flow_quote, flow_escaped = (
                     _flow_scan_line(rest, 0) if is_flow else (0, None, False)
@@ -727,6 +732,21 @@ def redact_secrets(text: str) -> str:
         assign = _KEY_ASSIGN_RE.search(line)
         if assign:
             rest = _strip_yaml_prefix(line[assign.end() :].strip())
+            if rest.startswith(("{", "[")):
+                newline = line[len(stripped_line) :]
+                out.append(line[: assign.start()] + "[REDACTED]" + newline)
+                flow_depth, flow_quote, flow_escaped = _flow_scan_line(rest, 0)
+                j = i + 1
+                while flow_depth > 0 and j < len(lines):
+                    nxt = lines[j]
+                    nxt_newline = nxt[len(nxt.rstrip("\r\n")) :]
+                    out.append("[REDACTED]" + nxt_newline)
+                    flow_depth, flow_quote, flow_escaped = _flow_scan_line(
+                        nxt, flow_depth, flow_quote, flow_escaped
+                    )
+                    j += 1
+                i = j
+                continue
             unterminated, quote_delim, quote_escaped = _quote_state(rest)
             preceding = line[: assign.start()].rstrip()
             if preceding and preceding[-1] in "?&=/":

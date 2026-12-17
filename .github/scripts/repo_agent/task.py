@@ -328,7 +328,6 @@ def main() -> int:
         action = result.get("action") or "task"
         resolved_files = [str(p) for p in (result.get("resolved_files") or [])]
         summary_text = result.get("summary", "")
-        already_verified = False
         cherrypick_resolved = False
         if action == "cherrypick":
             if not is_pr or not pr:
