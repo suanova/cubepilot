@@ -321,20 +321,26 @@ def diff_has_conflict_markers(
     proc = git(wt, "diff", "--unified=0", f"{base_ref}...HEAD")
     bad = []
     current_file = ""
+    in_hunk = False
     for line in proc.stdout.splitlines():
         if line.startswith("diff --git "):
             current_file = ""
+            in_hunk = False
             continue
-        if line.startswith("+++ "):
-            spec = line[4:].strip()
-            if spec.startswith('"'):
-                try:
-                    decoded = ast.literal_eval(spec)
-                except Exception:
-                    decoded = spec.strip('"')
-                current_file = decoded[2:] if decoded.startswith("b/") else decoded
-            elif spec.startswith("b/"):
-                current_file = spec[2:]
+        if line.startswith("@@"):
+            in_hunk = True
+            continue
+        if not in_hunk:
+            if line.startswith("+++ "):
+                spec = line[4:].strip()
+                if spec.startswith('"'):
+                    try:
+                        decoded = ast.literal_eval(spec)
+                    except Exception:
+                        decoded = spec.strip('"')
+                    current_file = decoded[2:] if decoded.startswith("b/") else decoded
+                elif spec.startswith("b/"):
+                    current_file = spec[2:]
             continue
         if line.startswith("+") and not line.startswith("+++"):
             content = line[1:]
@@ -477,18 +483,22 @@ def _redact_pem(text: str) -> str:
             out.append(line[: header.start()] + "[REDACTED]" + line[header.end() :])
             i += 1
             while i < len(lines):
-                raw_line = lines[i].lstrip(" \t")
-                if raw_line[:1] in "+-":
-                    raw_line = raw_line[1:]
-                stripped = raw_line.strip()
+                raw_stripped = lines[i].strip()
                 newline = lines[i][len(lines[i].rstrip("\r\n")) :]
-                if stripped.startswith("-----END ") and "PRIVATE KEY" in stripped:
+                if raw_stripped.startswith("-----END ") and "PRIVATE KEY" in raw_stripped:
                     out.append("[REDACTED]" + newline)
                     i += 1
                     break
+                raw_line = lines[i].lstrip(" \t")
+                if raw_line[:1] in "+-" and not raw_line.startswith("---"):
+                    raw_line = raw_line[1:]
+                stripped = raw_line.strip()
                 if (
                     stripped == ""
-                    or re.match(r"^(?:Version|Comment|Hash|MessageID): ", stripped)
+                    or re.match(
+                        r"^(?:Version|Comment|Hash|MessageID|Proc-Type|DEK-Info|Charset): ",
+                        stripped,
+                    )
                     or re.match(r"^[A-Za-z0-9+/=]{8,}$", stripped)
                 ):
                     out.append("[REDACTED]" + newline)
@@ -544,9 +554,6 @@ def _line_has_closing_quote(line: str, quote: str) -> bool:
             elif ch == '"':
                 return True
         else:
-            if ch == "\\" and idx + 1 < len(line):
-                idx += 2
-                continue
             if ch == "'":
                 if idx + 1 < len(line) and line[idx + 1] == "'":
                     idx += 2
@@ -608,7 +615,7 @@ def redact_secrets(text: str) -> str:
                 or rest.startswith(("|", ">"))
                 or unterminated
                 or rest.startswith("#")
-                or bool(re.fullmatch(r"[&!][A-Za-z0-9_-]*", rest))
+                or bool(re.fullmatch(r"[&!]\S*", rest))
             )
             if block_like:
                 key_match = _KEY_ASSIGN_RE.search(line)
@@ -644,7 +651,7 @@ def redact_secrets(text: str) -> str:
                 i = j
                 continue
         assign = _KEY_ASSIGN_RE.search(line)
-        if assign:
+        if assign and not line[: assign.start()].strip(" \t-"):
             rest = _strip_yaml_prefix(line[assign.end() :].strip())
             if rest[:1] in ('"', "'") and not _line_has_closing_quote(rest[1:], rest[0]):
                 quote = rest[0]
@@ -688,14 +695,13 @@ def commit_already_applied(wt: str, base_ref: str, sha: str) -> bool:
             return True
     # A combined/edited version of the change may not match patch-id; test whether
     # the incoming diff can be reverse-applied to the current worktree.
-    patch = git(wt, "diff", "--binary", "--unified=0", f"{sha}^", sha, check=False, binary=True)
+    patch = git(wt, "diff", "--binary", f"{sha}^", sha, check=False, binary=True)
     if patch.returncode == 0 and patch.stdout.strip():
         applied = git(
             wt,
             "apply",
             "--reverse",
             "--check",
-            "--unidiff-zero",
             "--whitespace=nowarn",
             "-",
             input_bytes=patch.stdout,
