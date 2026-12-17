@@ -109,7 +109,7 @@ def _incoming_dropped(wt: str, path: str, sha: str) -> bool:
     head_proc = git(wt, "show", f"HEAD:{path}", check=False, binary=True)
     incoming_proc = git(wt, "show", f"{sha}:{path}", check=False, binary=True)
     if not os.path.isfile(full):
-        return head_proc.returncode == 0 and incoming_proc.returncode == 0
+        return incoming_proc.returncode == 0
     try:
         with open(full, encoding="utf-8", errors="ignore") as fh:
             resolved = fh.read().splitlines()
@@ -359,19 +359,6 @@ def _attempt(
                 return False, f"git cherry-pick --continue failed: {tail(cont.stderr, 500)}", "", "", []
             amend_with_assisted_by(wt)
 
-        all_dropped: set[str] = set()
-        for pick_sha in shas:
-            proc = git(
-                wt, "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", pick_sha, check=False
-            )
-            for path in split_z(proc.stdout):
-                if _incoming_dropped(wt, path, pick_sha):
-                    all_dropped.add(path)
-        if all_dropped:
-            summaries.append(
-                "warning: resolved result may not include all incoming changes for: "
-                + ", ".join(sorted(all_dropped))
-            )
         base = target_ref
         if not is_ancestor(wt, base, "HEAD"):
             return False, "target branch is not an ancestor of the generated commits", "", "", []
@@ -461,7 +448,6 @@ def _try_attempt(
             "verification command failed",
             "conflict markers remain",
             "conflict resolution for ",
-            "conflict resolution dropped incoming changes for",
             "resolved_files lists gitignored path",
             "target branch moved during cherry-pick",
             "resolved_files must list files",

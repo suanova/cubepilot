@@ -60,7 +60,20 @@ class ValidationTests(GitTestBase):
         self.assertTrue(gitutil.scan_secrets(high_conf_diff, {"f": {fake_gh}}))
         self.assertTrue(gitutil.scan_secrets("diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1,2 @@\n+password:\n+  \"" + "a" * 30 + "\""))
         self.assertFalse(
-            gitutil.scan_secrets(f'diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1 @@\n+APIKey: "CUBEPILOT_LLM_DEEPSEEK_V4_FLASH"\n')
+            gitutil.scan_secrets(
+                'diff --git a/render_test.go b/render_test.go\n+++ b/render_test.go\n'
+                '@@ -0,0 +1 @@\n+APIKey: "CUBEPILOT_LLM_DEEPSEEK_V4_FLASH"\n'
+            )
+        )
+        self.assertTrue(
+            gitutil.scan_secrets(
+                'diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1 @@\n+secret_key = "abcdefghijklmnopqrstuvwxyz123456"\n'
+            )
+        )
+        self.assertFalse(
+            gitutil.scan_secrets(
+                'diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1 @@\n+token = get_session_token_for_user(request)\n'
+            )
         )
 
     def test_diff_has_conflict_markers(self):

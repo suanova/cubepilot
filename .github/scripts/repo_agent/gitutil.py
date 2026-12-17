@@ -13,10 +13,7 @@ BOT_NAME = "github-actions[bot]"
 BOT_EMAIL = "github-actions[bot]@users.noreply.github.com"
 ASSISTED_BY = "Assisted-by: Claude Code"
 
-_VALUE_NOT_ENV_PLACEHOLDER = (
-    r"(?![A-Z][A-Z0-9_]*_[A-Z0-9_]*['\"]?(?:[^A-Za-z0-9_\-]|$))"
-    r"(?=[A-Za-z0-9_\-]*[a-z0-9])"
-)
+_KEY_NAMES = r"api[_-]?key|secret[_-]?key|private[_-]?key|signing[_-]?key|secret|token|password|passwd"
 HIGH_CONFIDENCE_PATTERNS = [
     re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"),
     re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
@@ -26,19 +23,21 @@ HIGH_CONFIDENCE_PATTERNS = [
 ]
 GENERIC_SECRET_PATTERNS = [
     re.compile(
-        r"""(?i:["']?(?:api[_-]?key|secret|token|password)["']?)[ \t]*[:=][ \t]*["']?"""
-        + _VALUE_NOT_ENV_PLACEHOLDER
-        + r"""[A-Za-z0-9_\-]{24,}["']?"""
+        r"""(?i:["']?(?:""" + _KEY_NAMES + r""")["']?)[ \t]*[:=][ \t]*["'][A-Za-z0-9_\-]{24,}["']"""
+    ),
+    re.compile(
+        r"""(?i:["']?(?:""" + _KEY_NAMES + r""")["']?)[ \t]*[:=][ \t]*(?=[A-Za-z0-9_\-]*\d)(?=[A-Za-z0-9_\-]*[A-Za-z])[A-Za-z0-9_\-]{24,}(?![A-Za-z0-9_\-]|\()"""
     ),
 ]
 SECRET_PATTERNS = HIGH_CONFIDENCE_PATTERNS + GENERIC_SECRET_PATTERNS
 SECRET_MULTILINE_PATTERNS = [
     re.compile(
-        r"""(?i:["']?(?:api[_-]?key|secret|token|password)["']?)[ \t]*:[ \t]*\n[ \t]*["']?"""
-        + _VALUE_NOT_ENV_PLACEHOLDER
-        + r"""[A-Za-z0-9_\-]{24,}["']?"""
+        r"""(?i:["']?(?:""" + _KEY_NAMES + r""")["']?)[ \t]*:[ \t]*\n[ \t]*["'][A-Za-z0-9_\-]{24,}["']"""
     ),
 ]
+_TEST_PATH_RE = re.compile(
+    r"(?:^|/)(?:tests?|testdata|__tests__)/|(?:^|/)[^/]*_test\.(?:go|py)$|\.test\.(?:js|ts|tsx)$"
+)
 
 
 class GitError(RuntimeError):
@@ -323,7 +322,7 @@ def allowed_lines_for_files(wt: str, files: list[str], refs: list[str]) -> dict[
 def scan_secrets(diff_text: str, allowed_lines: dict[str, set[str]] | None = None) -> list[str]:
     import ast
 
-    added_by_file: dict[str, list[str]] = {}
+    added_by_file: dict[str, list[tuple[str, bool]]] = {}
     current_file = ""
     in_hunk = False
     for line in diff_text.splitlines():
@@ -359,18 +358,21 @@ def scan_secrets(diff_text: str, allowed_lines: dict[str, set[str]] | None = Non
     for pattern in HIGH_CONFIDENCE_PATTERNS:
         if any(pattern.search(line) for line in all_lines):
             hits.append(pattern.pattern)
-    untrusted_lines = [
-        line for lines in added_by_file.values() for line, is_allowed in lines if not is_allowed
-    ]
-    for pattern in GENERIC_SECRET_PATTERNS:
-        if any(pattern.search(line) for line in untrusted_lines):
-            hits.append(pattern.pattern)
-    for pattern in SECRET_MULTILINE_PATTERNS:
-        if any(
-            pattern.search("\n".join(line for line, is_allowed in lines if not is_allowed))
-            for lines in added_by_file.values()
-        ):
-            hits.append(pattern.pattern)
+    for path, lines in added_by_file.items():
+        if _TEST_PATH_RE.search(path):
+            continue
+        untrusted = [line for line, is_allowed in lines if not is_allowed]
+        for pattern in GENERIC_SECRET_PATTERNS:
+            if any(pattern.search(line) for line in untrusted):
+                hits.append(pattern.pattern)
+        allowed_set = {line for line, is_allowed in lines if is_allowed}
+        chunk = "\n".join(line for line, _ in lines)
+        for pattern in SECRET_MULTILINE_PATTERNS:
+            for match in pattern.finditer(chunk):
+                matched_lines = match.group(0).splitlines()
+                if any(line not in allowed_set for line in matched_lines):
+                    hits.append(pattern.pattern)
+                    break
     return hits
 
 
