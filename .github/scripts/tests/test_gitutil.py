@@ -44,14 +44,17 @@ class ValidationTests(GitTestBase):
         self.assertFalse(gitutil.validate_branch_name("", self.repo))
 
     def test_scan_secrets(self):
-        self.assertTrue(gitutil.scan_secrets("diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1 @@\n+token = ghp_1234567890abcdefghijklmnopqrstuvwxyz\n"))
+        fake_gh = "ghp_" + "1234567890abcdefghijklmnopqrstuvwxyz"
+        fake_sk = "sk-" + "123456789012345678901234"
+        self.assertTrue(gitutil.scan_secrets(f"diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1 @@\n+token = {fake_gh}\n"))
         self.assertTrue(gitutil.scan_secrets("diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1 @@\n+-----BEGIN RSA PRIVATE KEY-----\n"))
         self.assertTrue(gitutil.scan_secrets('diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1 @@\n+api_key = "' + "a" * 30 + '"\n'))
         self.assertFalse(gitutil.scan_secrets("diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1 @@\n+normal code line\n+return value\n"))
-        self.assertFalse(gitutil.scan_secrets("diff --git a/f b/f\n+++ b/f\n@@ -1 +0,0 @@\n-token = ghp_1234567890abcdefghijklmnopqrstuvwxyz\n"))
-        self.assertTrue(gitutil.scan_secrets('diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1 @@\n++++token = "sk-123456789012345678901234"\n'))
-        diff = "diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1 @@\n+ghp_1234567890abcdefghijklmnopqrstuvwxyz\n"
-        self.assertEqual(gitutil.scan_secrets(diff, {"f": {"ghp_1234567890abcdefghijklmnopqrstuvwxyz"}}), [])
+        self.assertFalse(gitutil.scan_secrets(f"diff --git a/f b/f\n+++ b/f\n@@ -1 +0,0 @@\n-token = {fake_gh}\n"))
+        self.assertTrue(gitutil.scan_secrets(f'diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1 @@\n++++token = "{fake_sk}"\n'))
+        diff = f"diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1 @@\n+{fake_gh}\n"
+        self.assertEqual(gitutil.scan_secrets(diff, {"f": {fake_gh}}), [])
+        self.assertTrue(gitutil.scan_secrets("diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1,2 @@\n+password:\n+  \"" + "a" * 30 + "\""))
 
     def test_diff_has_conflict_markers(self):
         self.write("file.txt", "line1\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> abc\nline3\n")
@@ -124,8 +127,9 @@ class CherryPickTests(GitTestBase):
 
 class RedactionTests(unittest.TestCase):
     def test_redact_secrets(self):
-        redacted = gitutil.redact_secrets("leak ghp_1234567890abcdefghijklmnopqrstuvwxyz end")
-        self.assertNotIn("ghp_1234567890", redacted)
+        fake_gh = "ghp_" + "1234567890abcdefghijklmnopqrstuvwxyz"
+        redacted = gitutil.redact_secrets(f"leak {fake_gh} end")
+        self.assertNotIn("ghp_" + "1234567890", redacted)
         self.assertIn("[REDACTED]", redacted)
 
 

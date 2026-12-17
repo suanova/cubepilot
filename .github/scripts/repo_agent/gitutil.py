@@ -187,7 +187,7 @@ def fetch_refs(workspace: str, repo: str, token: str, pr_number: int | None = No
             url,
             f"+refs/pull/{pr_number}/head:refs/repo-agent/pr/{pr_number}/head",
             env=env,
-            check=False,
+            check=True,
         )
 
 
@@ -308,7 +308,7 @@ def allowed_lines_for_files(wt: str, files: list[str], refs: list[str]) -> dict[
 def scan_secrets(diff_text: str, allowed_lines: dict[str, set[str]] | None = None) -> list[str]:
     import ast
 
-    added_lines = []
+    added_by_file: dict[str, list[str]] = {}
     current_file = ""
     in_hunk = False
     for line in diff_text.splitlines():
@@ -336,16 +336,17 @@ def scan_secrets(diff_text: str, allowed_lines: dict[str, set[str]] | None = Non
         if not line.startswith("+"):
             continue
         content = line[1:].rstrip("\r")
-        if allowed_lines is not None and content in allowed_lines.get(current_file, set()):
+        allowed = allowed_lines.get(current_file, set()) if allowed_lines is not None else set()
+        if allowed_lines is not None and content in allowed:
             continue
-        added_lines.append(content)
+        added_by_file.setdefault(current_file, []).append(content)
     hits = []
+    all_lines = [line for lines in added_by_file.values() for line in lines]
     for pattern in SECRET_PATTERNS:
-        if any(pattern.search(line) for line in added_lines):
+        if any(pattern.search(line) for line in all_lines):
             hits.append(pattern.pattern)
-    chunk = "\n".join(added_lines)
     for pattern in SECRET_MULTILINE_PATTERNS:
-        if pattern.search(chunk):
+        if any(pattern.search("\n".join(lines)) for lines in added_by_file.values()):
             hits.append(pattern.pattern)
     return hits
 
@@ -439,7 +440,7 @@ def delete_remote_branch(wt: str, repo: str, token: str, branch: str) -> None:
 
 
 def is_ignored(wt: str, path: str) -> bool:
-    proc = git(wt, "--literal-pathspecs", "check-ignore", "-q", "--", path, check=False)
+    proc = git(wt, "check-ignore", "-q", "--", path, check=False)
     return proc.returncode == 0
 
 
@@ -598,6 +599,19 @@ def pr_commits_for_cherrypick(api, workspace: str, pr: dict) -> list[str]:
     def associated(sha: str) -> bool:
         return any(p.get("number") == pr_number for p in api.get_commit_pulls(sha))
 
+    def pr_commits() -> tuple[list[str], list[str]]:
+        found: list[str] = []
+        missing: list[str] = []
+        for item in api.list_pull_commits(pr_number):
+            sha = item.get("sha")
+            if not sha:
+                continue
+            if resolve_ref(workspace, f"{sha}^{{commit}}"):
+                found.append(sha)
+            else:
+                missing.append(sha)
+        return found, missing
+
     if parents:
         chain: list[str] = []
         current = merge_sha
@@ -609,32 +623,26 @@ def pr_commits_for_cherrypick(api, workspace: str, pr: dict) -> list[str]:
                 break
             current = parent_line[1]
         if chain:
+            if len(chain) == 1 and not associated(parents[0]):
+                return chain
+            if pull_commit_count <= 1 or len(chain) == pull_commit_count:
+                return list(reversed(chain))
+            found, missing = pr_commits()
+            if found and not missing:
+                return found
             return list(reversed(chain))
         if pull_commit_count <= 1:
             return [merge_sha]
-        out = git(
-            workspace,
-            "rev-list",
-            "--reverse",
-            "--no-merges",
-            f"{merge_sha}~{pull_commit_count}..{merge_sha}",
-        ).stdout
-        commits = [line.strip() for line in out.splitlines() if line.strip()]
-        if commits:
-            return commits
+        found, missing = pr_commits()
+        if found and not missing:
+            return found
+        if missing:
+            raise GitError("PR commits are not available locally: " + ", ".join(missing))
+        return [merge_sha]
 
-    commits = []
-    missing = []
-    for item in api.list_pull_commits(pr_number):
-        sha = item.get("sha")
-        if not sha:
-            continue
-        if resolve_ref(workspace, f"{sha}^{{commit}}"):
-            commits.append(sha)
-        else:
-            missing.append(sha)
+    found, missing = pr_commits()
     if missing:
         raise GitError("PR commits are not available locally: " + ", ".join(missing))
-    if commits:
-        return commits
+    if found:
+        return found
     raise GitError("could not determine commits to cherry-pick for this PR")

@@ -103,6 +103,21 @@ def _staged_snapshot(wt: str) -> dict[str, list[str]]:
     return {path: sorted(entries) for path, entries in snap.items()}
 
 
+def _file_matches_ref(wt: str, path: str, ref: str) -> bool | None:
+    proc = git(wt, "show", f"{ref}:{path}", check=False, binary=True)
+    if proc.returncode != 0:
+        return None
+    full = os.path.join(wt, path)
+    if not os.path.isfile(full):
+        return False
+    try:
+        with open(full, "rb") as fh:
+            actual = fh.read()
+    except OSError:
+        return False
+    return actual == proc.stdout
+
+
 def _attempt(
     workspace: str,
     repo: str,
@@ -210,6 +225,17 @@ def _attempt(
             summaries.append(redact_secrets(result.get("summary", "")))
             if staged_file_has_conflict_markers(wt, conflicting):
                 return False, "conflict markers remain after agent resolution", "", "", []
+            dropped = [
+                path for path in conflicting
+                if _file_matches_ref(wt, path, "HEAD") is True
+                and _file_matches_ref(wt, path, sha) is False
+            ]
+            if dropped:
+                return (
+                    False,
+                    "conflict resolution dropped incoming changes for: " + ", ".join(dropped),
+                    "", "", [],
+                )
             unstaged_edited = set(split_z(git(wt, "diff", "--name-only", "-z").stdout))
             staged_after_snap = _staged_snapshot(wt)
             staged_changed = {
@@ -232,7 +258,9 @@ def _attempt(
                 full = os.path.join(wt, norm)
                 if os.path.isdir(full) or norm == ".":
                     return False, f"resolved_files must list files, not directories: {rel}", "", "", []
-                if (os.path.isfile(full) or os.path.islink(full)) and not is_ignored(wt, norm):
+                if os.path.isfile(full) or os.path.islink(full):
+                    if is_ignored(wt, norm):
+                        return False, f"resolved_files lists gitignored path: {rel}", "", "", []
                     declared.add(norm)
             staged_new = split_z(
                 git(
@@ -303,7 +331,7 @@ def _attempt(
         if diff_has_conflict_markers(wt, base):
             return False, "conflict markers remain in the diff", "", "", []
         diff_text = git(wt, "diff", "--unified=0", f"{base}...HEAD").stdout
-        allowed = allowed_lines_for_files(wt, files, [base, *shas])
+        allowed = allowed_lines_for_files(wt, files, [base])
         if scan_secrets(diff_text, allowed):
             return False, "possible secret detected in generated changes; refusing to push", "", "", []
         if token:
@@ -373,6 +401,7 @@ def _try_attempt(
             "verification command failed",
             "conflict markers remain",
             "conflict resolution for ",
+            "conflict resolution dropped incoming changes for ",
             "target branch moved during cherry-pick",
             "resolved_files must list files",
             "unmerged index entries remain",

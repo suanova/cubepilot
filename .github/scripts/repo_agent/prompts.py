@@ -75,7 +75,7 @@ Your job:
 4. You have file read/edit/search tools only (no shell, git, or network commands). The orchestrator
    stages, commits, and runs verification for the resolution.
 5. List every file you created or modified (repo-relative paths) in resolved_files. Do not create
-   temporary or scratch files.
+   temporary/scratch files or files matched by .gitignore, and do not list ignored paths.
 
 {SAFETY_RULES}
 {RESULT_RULES}"""
@@ -88,6 +88,7 @@ def task_prompt(
     source_markdown: str,
     base_branch: str,
     commits_to_cherry_pick: list[str] | None = None,
+    start_description: str = "",
     feedback: str = "",
 ) -> str:
     source_kind = "maintainer instruction"
@@ -123,8 +124,8 @@ How to act:
   and follow repository conventions that do not conflict with the safety rules below.
 - You have file read/edit/search tools only (no shell, build, git, or network commands); the
   orchestrator commits, validates, runs verification, and performs pushes/PRs.
-- You are in a detached worktree based on origin/{base_branch}. Source context above may include
-  truncated PR patches; you cannot run git commands.
+- You are in a detached worktree at {start_description or f'origin/{base_branch}'}. Source context
+  above may include truncated PR patches; you cannot run git commands.
 - For a question or explanation request: investigate and return status="answered" with the reply in answer.
   Do not change files.
 - For a general code request (for example "finish the follow-up described in the PR description"):

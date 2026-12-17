@@ -72,7 +72,9 @@ def _declared_paths(wt: str, result: dict) -> set[str]:
         full = os.path.join(wt, norm)
         if norm == "." or os.path.isdir(full):
             raise TaskError(f"resolved_files must list files, not directories: {rel}")
-        if (os.path.isfile(full) or os.path.islink(full)) and not is_ignored(wt, norm):
+        if os.path.isfile(full) or os.path.islink(full):
+            if is_ignored(wt, norm):
+                raise TaskError(f"resolved_files lists gitignored path: {rel}")
             declared.add(norm)
     return declared
 
@@ -261,11 +263,21 @@ def main() -> int:
 
         source = _source_markdown(api, comment_api, number, is_pr, issue, pr, commits_to_pick)
         start_ref = base_ref
+        same_repo_open_pr = False
         if is_pr and pr and pr.get("state") == "open":
-            pr_ref = f"refs/repo-agent/pr/{number}/head"
-            if resolve_ref(workspace, pr_ref):
+            head_repo = ((pr.get("head") or {}).get("repo") or {}).get("full_name")
+            if head_repo == repo:
+                pr_ref = f"refs/repo-agent/pr/{number}/head"
+                if not resolve_ref(workspace, pr_ref):
+                    raise TaskError("could not fetch the PR head ref for this open PR")
                 start_ref = pr_ref
+                same_repo_open_pr = True
         wt = worktree_add(workspace, start_ref)
+        start_description = (
+            f"the source PR head (refs/repo-agent/pr/{number}/head)"
+            if same_repo_open_pr
+            else f"origin/{base_branch}"
+        )
         prompt = task_prompt(
             repo=repo,
             trigger=trigger,
@@ -273,6 +285,7 @@ def main() -> int:
             source_markdown=source,
             base_branch=base_branch,
             commits_to_cherry_pick=commits_to_pick,
+            start_description=start_description,
         )
         task_deadline = job_deadline(3000)
         remaining = task_deadline - time.monotonic()
@@ -396,10 +409,9 @@ def main() -> int:
             )
             base_for_diff = start_ref
             pr_base = base_branch
-            if is_pr and pr and pr.get("state") == "open":
-                head_repo = ((pr.get("head") or {}).get("repo") or {}).get("full_name")
+            if same_repo_open_pr:
                 head_ref = (pr.get("head") or {}).get("ref")
-                if head_repo == repo and head_ref:
+                if head_ref:
                     pr_base = head_ref
             branch = f"task-{number}-{suffix}"
             pr_title = _clean_title(result.get("pr_title"), result.get("summary"), f"Agent task for #{number}")
@@ -425,8 +437,7 @@ def main() -> int:
         if diff_has_conflict_markers(wt, base_for_diff):
             raise TaskError("generated diff contains conflict markers")
         diff_text = git(wt, "diff", "--unified=0", f"{base_for_diff}...HEAD").stdout
-        incoming_refs = commits_to_pick if action == "cherrypick" else []
-        allowed = allowed_lines_for_files(wt, files, [base_for_diff, *incoming_refs])
+        allowed = allowed_lines_for_files(wt, files, [base_for_diff])
         hits = scan_secrets(diff_text, allowed)
         if hits:
             raise TaskError("possible secret detected in generated changes; refusing to push")
