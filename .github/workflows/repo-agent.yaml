@@ -26,7 +26,9 @@ jobs:
       issues: write
       checks: read
     uses: suanova/ci-toolkit/.github/workflows/repo-agent.yaml@main
-    secrets: inherit
+    secrets:
+      SUANOVA_BOT_APP_PRIVATE_KEY: ${{ secrets.SUANOVA_BOT_APP_PRIVATE_KEY }}
+      AGENT_LLM_API_KEY: ${{ secrets.AGENT_LLM_API_KEY }}
     with:
       runner_labels: ${{ vars.CI_RUNNER_LABELS || 'ubuntu-latest' }}
       bot_client_id: ${{ vars.SUANOVA_BOT_CLIENT_ID }}
