@@ -225,6 +225,63 @@ class PrepareTests(unittest.TestCase):
         self.assertEqual(out["base_branch"], "release-1.0")
         self.assertEqual(base64.b64decode(out["instruction_b64"]).decode(), "explain this PR")
 
+    def test_fork_head_name_still_rejected(self):
+        self.write_event("/cherrypick release-2.0")
+        gh = FakeGitHub(
+            pull={
+                "merged_at": "2026-01-01T00:00:00Z",
+                "base": {"ref": "main"},
+                "head": {"ref": "release-2.0", "repo": {"full_name": "fork/repo"}},
+            }
+        )
+        self.assertEqual(self.run_prepare(gh), 0)
+        self.assertEqual(self.outputs(), {})
+        self.assertIn("matches this PR's head branch", gh.comments[0])
+
+    def test_merge_event_fork_head_name_skipped(self):
+        pr = {
+            "number": 7,
+            "merged": True,
+            "base": {"ref": "main"},
+            "head": {"ref": "release-2.0", "repo": {"full_name": "fork/repo"}},
+        }
+        with open(self.event_path, "w", encoding="utf-8") as fh:
+            json.dump({"action": "closed", "pull_request": pr}, fh)
+        marker = prepare._encode_queue_marker(11, ["release-2.0"], "alice")
+        gh = FakeGitHub(
+            permission={"alice": "write"},
+            comments=[
+                {"id": 21, "user": {"login": "github-actions[bot]", "type": "Bot"}, "body": marker}
+            ],
+        )
+        self.assertEqual(self.run_prepare(gh), 0)
+        self.assertEqual(self.outputs(), {})
+        self.assertTrue(any("matches this PR's head branch" in c for c in gh.comments))
+
+    def test_merge_event_interrupted_keeps_markers(self):
+        pr = {
+            "number": 7,
+            "merged": True,
+            "base": {"ref": "main"},
+            "head": {"ref": "feature"},
+        }
+        with open(self.event_path, "w", encoding="utf-8") as fh:
+            json.dump({"action": "closed", "pull_request": pr}, fh)
+        first = prepare._encode_queue_marker(11, ["release-2.0"], "alice")
+        second = prepare._encode_queue_marker(12, ["release-2.1"], "alice")
+        issue_comments = [
+            {"id": 21, "user": {"login": "github-actions[bot]", "type": "Bot"}, "body": first},
+            {"id": 22, "user": {"login": "github-actions[bot]", "type": "Bot"}, "body": second},
+        ]
+        gh = FakeGitHub(permission={"alice": "write"}, comments=issue_comments)
+        with mock.patch.object(prepare, "GitHub", return_value=gh), mock.patch.object(
+            prepare, "branch_exists_remote", side_effect=[True, KeyboardInterrupt()]
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                prepare.main()
+        self.assertIn("repo-agent-queue:", issue_comments[0]["body"])
+        self.assertIn("repo-agent-queue:", issue_comments[1]["body"])
+
     def test_issue_mention_uses_default_branch(self):
         self.write_event("@suanova-bot do the thing", is_pr=False)
         os.environ.update({"LLM_BASE_URL": "https://llm", "LLM_MODEL": "m", "LLM_API_KEY": "k"})

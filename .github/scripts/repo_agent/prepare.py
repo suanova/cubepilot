@@ -95,13 +95,12 @@ def _handle_merge_event(api: GitHub, repo: str, token: str, workspace: str, pr: 
             print(f"could not post queue skip comment: {exc}", file=sys.stderr)
         return 0
     head = (pr.get("head") or {}).get("ref", "")
-    head_repo = ((pr.get("head") or {}).get("repo") or {}).get("full_name")
 
     targets: list[str] = []
     skipped: list[str] = []
     errors: list[str] = []
     permissions: dict[str, str] = {}
-    consumed_comments: set[int] = set()
+    consumed: dict[int, dict] = {}
     for entry in entries:
         author = entry["author"]
         entry_targets = [str(t) for t in entry["targets"]]
@@ -129,7 +128,7 @@ def _handle_merge_event(api: GitHub, repo: str, token: str, workspace: str, pr: 
                     if not validate_branch_name(target, workspace):
                         skipped.append(f"`{target}`: invalid branch name")
                         continue
-                    if target == head and head_repo in (None, repo):
+                    if target == head:
                         skipped.append(f"`{target}`: matches this PR's head branch")
                         continue
                     try:
@@ -143,16 +142,8 @@ def _handle_merge_event(api: GitHub, repo: str, token: str, workspace: str, pr: 
                         continue
                     targets.append(target)
         marker_id = entry.get("marker_comment_id")
-        if not entry_error and marker_id and marker_id not in consumed_comments:
-            consumed_comments.add(int(marker_id))
-            body = _QUEUE_MARKER_RE.sub("", entry.get("marker_body", "")).rstrip()
-            if body:
-                body += "\n\n"
-            body += "_(queued cherry-pick processed)_"
-            try:
-                api.update_comment(int(marker_id), body)
-            except GitHubError as exc:
-                print(f"could not mark queued comment consumed: {exc}", file=sys.stderr)
+        if not entry_error and marker_id:
+            consumed.setdefault(int(marker_id), entry)
 
     # Do not report a skip for a target that another request runs successfully.
     skipped = [
@@ -172,17 +163,28 @@ def _handle_merge_event(api: GitHub, repo: str, token: str, workspace: str, pr: 
             api.post_comment(number, message)
         except GitHubError as exc:
             print(f"could not post queue report comment: {exc}", file=sys.stderr)
+    if targets:
+        _write_outputs(
+            {
+                "command": "cherrypick",
+                "trigger": "cherrypick",
+                "targets": " ".join(targets),
+                "instruction_b64": "",
+                "base_branch": "main",
+            }
+        )
+    # Consume markers only after validation and dispatch succeed, so a timed-out prepare can be retried.
+    for marker_id, entry in consumed.items():
+        body = _QUEUE_MARKER_RE.sub("", entry.get("marker_body", "")).rstrip()
+        if body:
+            body += "\n\n"
+        body += "_(queued cherry-pick processed)_"
+        try:
+            api.update_comment(marker_id, body)
+        except GitHubError as exc:
+            print(f"could not mark queued comment consumed: {exc}", file=sys.stderr)
     if not targets:
         return 1 if errors else 0
-    _write_outputs(
-        {
-            "command": "cherrypick",
-            "trigger": "cherrypick",
-            "targets": " ".join(targets),
-            "instruction_b64": "",
-            "base_branch": "main",
-        }
-    )
     return 0
 
 
@@ -264,7 +266,6 @@ def main() -> int:
             )
             return 0
         head = (pr.get("head") or {}).get("ref", "")
-        head_repo = ((pr.get("head") or {}).get("repo") or {}).get("full_name")
         for target in command.targets:
             if target == "main":
                 _reject(api, number, "Cherry-pick skipped: cannot cherry-pick into main")
@@ -272,7 +273,7 @@ def main() -> int:
             if not validate_branch_name(target, workspace):
                 _reject(api, number, f"Cherry-pick skipped: '{target}' is not a valid branch name")
                 return 0
-            if target == head and head_repo in (None, repo):
+            if target == head:
                 _reject(
                     api,
                     number,
