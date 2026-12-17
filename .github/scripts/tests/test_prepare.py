@@ -38,7 +38,7 @@ class FakeGitHub:
     def get_repo(self):
         return self.repo
 
-    def list_issue_comments(self, number):
+    def list_issue_comments(self, number, max_pages=20):
         return self.issue_comments
 
     def post_comment(self, number, body):
@@ -421,6 +421,17 @@ class PrepareTests(unittest.TestCase):
         )
         with mock.patch("urllib.request.urlopen", side_effect=error):
             self.assertEqual(api.get_permission("ghost"), "none")
+
+    def test_list_issue_comments_can_read_all_pages(self):
+        api = GitHub("token", "owner/repo")
+
+        def fake_request(method, url, *args, **kwargs):
+            page = int(url.rsplit("page=", 1)[1])
+            return [{"id": page}] * 100 if page <= 21 else []
+
+        with mock.patch.object(api, "request", side_effect=fake_request):
+            self.assertEqual(len(api.list_issue_comments(7)), 2000)
+            self.assertEqual(len(api.list_issue_comments(7, max_pages=None)), 2100)
 
     def test_issue_mention_uses_default_branch(self):
         self.write_event("@suanova-bot do the thing", is_pr=False)

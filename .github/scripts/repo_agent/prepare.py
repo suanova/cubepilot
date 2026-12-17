@@ -106,7 +106,7 @@ def _handle_merge_event(api: GitHub, repo: str, token: str, workspace: str, pr: 
         return 0
     number = int(pr["number"])
     try:
-        comments = api.list_issue_comments(number)
+        comments = api.list_issue_comments(number, max_pages=None)
     except GitHubError as exc:
         message = f"Cherry-pick queued request could not run: could not list PR comments: {exc}"
         print(message)
@@ -231,7 +231,7 @@ def consume_queued() -> int:
         return 1
     api = GitHub(token, repo)
     try:
-        comments = api.list_issue_comments(int(number_raw))
+        comments = api.list_issue_comments(int(number_raw), max_pages=None)
     except GitHubError as exc:
         print(f"could not list PR comments: {exc}", file=sys.stderr)
         return 1
