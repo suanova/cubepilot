@@ -137,11 +137,15 @@ workflow):
 @suanova-bot finish the follow up described in the PR description
 ```
 
-- `/cherrypick` and its `/cherry-pick` alias cherry-pick a merged `main` PR
-  onto existing target branches (quotes around branch names are accepted;
-  separate several targets with spaces). The cherry-pick keeps `-x` and opens
-  a PR against each target; nothing is merged automatically. Repeating the
-  command does not open a duplicate PR.
+- `/cherrypick` and its `/cherry-pick` alias cherry-pick a `main` PR onto
+  existing target branches (quotes around branch names are accepted; separate
+  several targets with spaces). The cherry-pick keeps `-x` and opens a PR
+  against each target; nothing is merged automatically. Repeating the command
+  does not open a duplicate PR.
+- Commenting `/cherrypick` on an open PR queues the request: the workflow
+  replies that it is queued and runs the cherry-pick automatically when the PR
+  is merged (after revalidating permissions and target branches). A queued
+  request on a PR that is closed without merging is not executed.
 - If a cherry-pick hits a conflict, the workflow replays it in a worktree and
   runs the coding agent to resolve the conflict. The resolved cherry-pick is
   pushed to the bot branch and opened as a draft PR with a warning comment;

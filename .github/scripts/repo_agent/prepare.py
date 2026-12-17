@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import sys
 
 from .commands import CHERRYPICK_COMMANDS, CommandError, parse_comment
@@ -23,6 +24,223 @@ def _write_outputs(values: dict[str, str]) -> None:
             if "\n" in value:
                 raise ValueError(f"output {key} contains a newline")
             fh.write(f"{key}={value}\n")
+
+
+_QUEUE_MARKER_RE = re.compile(r"<!-- repo-agent-queue: ([A-Za-z0-9+/=]+) -->")
+_BOT_LOGINS = ("github-actions[bot]", "suanova-bot[bot]")
+
+
+def _encode_queue_marker(comment_id: int, targets: list[str], author: str) -> str:
+    payload = json.dumps(
+        {"comment_id": comment_id, "targets": targets, "author": author},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return f"<!-- repo-agent-queue: {base64.b64encode(payload).decode('ascii')} -->"
+
+
+def _decode_queue_markers(comments: list[dict]) -> list[dict]:
+    by_id: dict[int, dict] = {}
+    for comment in comments:
+        comment_id = comment.get("id")
+        if isinstance(comment_id, int):
+            by_id[comment_id] = comment
+    entries: list[dict] = []
+    for comment in comments:
+        user = comment.get("user") or {}
+        if user.get("type") != "Bot" or user.get("login") not in _BOT_LOGINS:
+            continue
+        if not comment.get("body", "").startswith("Cherry-pick queued:"):
+            continue
+        for match in _QUEUE_MARKER_RE.finditer(comment.get("body", "")):
+            try:
+                data = json.loads(base64.b64decode(match.group(1)).decode("utf-8"))
+            except Exception:  # noqa: BLE001
+                continue
+            if not isinstance(data, dict):
+                continue
+            target_list = data.get("targets")
+            if not isinstance(target_list, list) or not all(isinstance(t, str) for t in target_list):
+                continue
+            author = str(data.get("author", ""))
+            # Trust a marker only if the referenced user comment is an actual matching /cherrypick.
+            source_id = data.get("comment_id")
+            source = by_id.get(source_id) if isinstance(source_id, int) else None
+            if source is None:
+                continue
+            source_user = source.get("user") or {}
+            if source_user.get("type") == "Bot" or source_user.get("login") != author:
+                continue
+            try:
+                command = parse_comment(source.get("body", ""))
+            except CommandError:
+                continue
+            if command is None or command.kind != "cherrypick" or command.targets != target_list:
+                continue
+            entries.append(
+                {
+                    "comment_id": source_id,
+                    "targets": target_list,
+                    "author": author,
+                    "marker_comment_id": comment.get("id"),
+                    "marker_body": comment.get("body", ""),
+                }
+            )
+    return entries
+
+
+def _consume_marker(api: GitHub, marker_id: int, marker_body: str) -> bool:
+    body = _QUEUE_MARKER_RE.sub("", marker_body).rstrip()
+    if body:
+        body += "\n\n"
+    body += "_(queued cherry-pick processed)_"
+    try:
+        api.update_comment(marker_id, body)
+    except GitHubError as exc:
+        print(f"could not mark queued comment consumed: {exc}", file=sys.stderr)
+        return False
+    return True
+
+
+def _handle_merge_event(api: GitHub, repo: str, token: str, workspace: str, pr: dict) -> int:
+    if not pr.get("merged"):
+        return 0
+    number = int(pr["number"])
+    try:
+        comments = api.list_issue_comments(number, max_pages=None)
+    except GitHubError as exc:
+        message = f"Cherry-pick queued request could not run: could not list PR comments: {exc}"
+        print(message)
+        try:
+            api.post_comment(number, message)
+        except GitHubError:
+            pass
+        return 1
+    entries = _decode_queue_markers(comments)
+    if not entries:
+        return 0
+    base = (pr.get("base") or {}).get("ref", "")
+    if base != "main":
+        message = (
+            f"Cherry-pick queued request skipped: PR was merged into `{base}`, not `main`."
+        )
+        print(message)
+        try:
+            api.post_comment(number, message)
+        except GitHubError as exc:
+            print(f"could not post queue skip comment: {exc}", file=sys.stderr)
+        for entry in entries:
+            marker_id = entry.get("marker_comment_id")
+            if marker_id:
+                _consume_marker(api, int(marker_id), entry.get("marker_body", ""))
+        return 0
+    head = (pr.get("head") or {}).get("ref", "")
+
+    targets: list[str] = []
+    skipped: list[str] = []
+    errors: list[str] = []
+    permissions: dict[str, str] = {}
+    consumed: dict[int, dict] = {}
+    for entry in entries:
+        author = entry["author"]
+        entry_targets = [str(t) for t in entry["targets"]]
+        entry_error = False
+        if not author:
+            skipped.append(f"queued request #{entry['comment_id']}: missing author")
+        elif author not in permissions:
+            try:
+                permissions[author] = api.get_permission(author)
+            except GitHubError as exc:
+                errors.append(
+                    f"`{', '.join(entry_targets)}`: could not check permission for {author}: {exc}"
+                )
+                entry_error = True
+        if not entry_error and author:
+            if permissions.get(author) not in ("admin", "maintain", "write"):
+                skipped.append(
+                    f"`{', '.join(entry_targets)}`: {author} no longer has write access"
+                )
+            else:
+                for target in entry_targets:
+                    if target in targets:
+                        continue
+                    if target == "main":
+                        skipped.append("`main`: cannot cherry-pick into main")
+                        continue
+                    if not validate_branch_name(target, workspace):
+                        skipped.append(f"`{target}`: invalid branch name")
+                        continue
+                    if target == head:
+                        skipped.append(f"`{target}`: matches this PR's head branch")
+                        continue
+                    try:
+                        exists = branch_exists_remote(repo, token, target)
+                    except Exception as exc:  # noqa: BLE001
+                        errors.append(f"could not verify target branch `{target}`: {exc}")
+                        entry_error = True
+                        continue
+                    if not exists:
+                        skipped.append(f"`{target}`: branch does not exist")
+                        continue
+                    targets.append(target)
+        marker_id = entry.get("marker_comment_id")
+        if not entry_error and marker_id:
+            consumed.setdefault(int(marker_id), entry)
+
+    # Do not report a skip for a target that another request runs successfully.
+    skipped = [
+        line
+        for line in dict.fromkeys(skipped)
+        if not any(f"`{target}`".lower() in line.lower() for target in targets)
+    ]
+    if errors or skipped:
+        lines = ["Cherry-pick queued request report:"]
+        lines.extend(f"- ERROR: {item}" for item in errors)
+        lines.extend(f"- SKIPPED: {item}" for item in skipped)
+        if errors:
+            lines.append("Re-comment `/cherrypick <target>` after the PR is merged to retry failed targets.")
+        message = "\n".join(lines)
+        print(message)
+        try:
+            api.post_comment(number, message)
+        except GitHubError as exc:
+            print(f"could not post queue report comment: {exc}", file=sys.stderr)
+    if not targets:
+        # No dispatch will run, so terminal skips can be consumed now; failed entries stay retryable.
+        for marker_id, entry in consumed.items():
+            _consume_marker(api, marker_id, entry.get("marker_body", ""))
+        return 1 if errors else 0
+    _write_outputs(
+        {
+            "command": "cherrypick",
+            "trigger": "cherrypick",
+            "targets": " ".join(targets),
+            "instruction_b64": "",
+            "base_branch": "main",
+        }
+    )
+    # Dispatch is deferred to the cherrypick job; its cleanup step consumes the markers.
+    return 0
+
+
+def consume_queued() -> int:
+    token = os.environ.get("GH_TOKEN", "")
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    number_raw = os.environ.get("PR_NUMBER", "")
+    if not token or not repo or not number_raw.isdigit():
+        print("missing GH_TOKEN, GITHUB_REPOSITORY, or PR_NUMBER", file=sys.stderr)
+        return 1
+    api = GitHub(token, repo)
+    try:
+        comments = api.list_issue_comments(int(number_raw), max_pages=None)
+    except GitHubError as exc:
+        print(f"could not list PR comments: {exc}", file=sys.stderr)
+        return 1
+    ok = True
+    for entry in _decode_queue_markers(comments):
+        marker_id = entry.get("marker_comment_id")
+        if marker_id and not _consume_marker(api, int(marker_id), entry.get("marker_body", "")):
+            ok = False
+    return 0 if ok else 1
 
 
 def _reject(api: GitHub, number: int, body: str) -> None:
@@ -44,6 +262,10 @@ def main() -> int:
 
     with open(event_path, encoding="utf-8") as fh:
         event = json.load(fh)
+    if "pull_request" in event and "comment" not in event:
+        if event.get("action") != "closed":
+            return 0
+        return _handle_merge_event(GitHub(token, repo), repo, token, workspace, event["pull_request"])
     issue = event.get("issue", {})
     comment = event.get("comment", {})
     user = comment.get("user", {})
@@ -90,9 +312,6 @@ def main() -> int:
         except GitHubError as exc:
             _reject(api, number, f"Cherry-pick skipped: could not load PR #{number}: {exc}")
             return 0
-        if not pr.get("merged_at"):
-            _reject(api, number, f"Cherry-pick skipped: PR #{number} is not merged.")
-            return 0
         base = (pr.get("base") or {}).get("ref", "")
         if base != "main":
             _reject(
@@ -125,6 +344,24 @@ def main() -> int:
             if not exists:
                 _reject(api, number, f"Cherry-pick skipped: target branch '{target}' does not exist.")
                 return 0
+        if not pr.get("merged_at"):
+            if pr.get("state") == "open":
+                marker = _encode_queue_marker(
+                    int(comment.get("id") or 0), command.targets, actor
+                )
+                message = (
+                    f"Cherry-pick queued: will run after PR #{number} is merged "
+                    f"(targets: {', '.join(command.targets)}).\n\n{marker}"
+                )
+                print(message)
+                try:
+                    api.post_comment(number, message)
+                except GitHubError as exc:
+                    print(f"could not post queued comment: {exc}", file=sys.stderr)
+                    return 1
+                return 0
+            _reject(api, number, f"Cherry-pick skipped: PR #{number} is not merged.")
+            return 0
         _write_outputs(
             {
                 "command": "cherrypick",

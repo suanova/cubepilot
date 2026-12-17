@@ -51,9 +51,10 @@ class GitHub:
         except urllib.error.URLError as exc:
             raise GitHubError(0, str(exc.reason)) from exc
 
-    def _paginate(self, path: str, per_page: int = 100, max_pages: int = 20):
+    def _paginate(self, path: str, per_page: int = 100, max_pages: int | None = 20):
         items = []
-        for page in range(1, max_pages + 1):
+        page = 1
+        while max_pages is None or page <= max_pages:
             sep = "&" if "?" in path else "?"
             batch = self.request("GET", f"{path}{sep}per_page={per_page}&page={page}")
             if not batch:
@@ -61,11 +62,16 @@ class GitHub:
             items.extend(batch)
             if len(batch) < per_page:
                 break
+            page += 1
         return items
 
     def get_permission(self, actor: str) -> str:
         encoded = urllib.parse.quote(actor, safe="")
-        data = self.request("GET", f"/repos/{self.repo}/collaborators/{encoded}/permission")
+        data = self.request(
+            "GET",
+            f"/repos/{self.repo}/collaborators/{encoded}/permission",
+            quiet_404=True,
+        )
         return (data or {}).get("permission", "none")
 
     def get_repo(self):
@@ -77,13 +83,20 @@ class GitHub:
     def get_pull(self, number: int):
         return self.request("GET", f"/repos/{self.repo}/pulls/{number}")
 
-    def list_issue_comments(self, number: int):
-        return self._paginate(f"/repos/{self.repo}/issues/{number}/comments")
+    def list_issue_comments(self, number: int, max_pages: int | None = 20):
+        return self._paginate(f"/repos/{self.repo}/issues/{number}/comments", max_pages=max_pages)
 
     def post_comment(self, number: int, body: str):
         return self.request(
             "POST",
             f"/repos/{self.repo}/issues/{number}/comments",
+            {"body": body},
+        )
+
+    def update_comment(self, comment_id: int, body: str):
+        return self.request(
+            "PATCH",
+            f"/repos/{self.repo}/issues/comments/{comment_id}",
             {"body": body},
         )
 
