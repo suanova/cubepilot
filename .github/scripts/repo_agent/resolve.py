@@ -375,6 +375,8 @@ def _attempt(
         if missing:
             return False, "cherry-pick commits are missing from the generated branch: " + ", ".join(missing), "", "", []
         files = changed_files(wt, base)
+        if not files:
+            return False, "nothing to cherry-pick (empty net change)", "", "", []
         allowed = allowed_lines_for_files(wt, files, [base, *shas])
         if staged_file_has_conflict_markers(wt, files, allowed):
             return False, "conflict markers remain in the generated changes", "", "", []

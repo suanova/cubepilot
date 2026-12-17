@@ -27,11 +27,12 @@ HIGH_CONFIDENCE_PATTERNS = [
     re.compile(r"AKIA[0-9A-Z]{16}"),
     re.compile(r"\bsk-[A-Za-z0-9_\-]{20,}\b"),
     re.compile(
-        r"""(?i:["']?authorization["']?[ \t]*[:=][ \t]*["']?(?:bearer|basic|digest|token)[ \t]+[^\s"']{8,}["']?)"""
+        r"""(?i:["']?authorization["']?[ \t]*[:=][ \t]*["']?(?:bearer|basic|digest|token)[ \t]+"""
+        r"""(?![$<{])(?![A-Z0-9_]*_[A-Z0-9_]*(?:[ \t"']|$))[^\s"']{8,}["']?)"""
     ),
 ]
 _KEY_PREFIX = r"(?i:[\"']?(?:" + _KEY_NAMES + r")[\"']?)[ \t]*[:=][ \t]*"
-_VALUE_TOKEN = r"[A-Za-z0-9_\-+/=.~%@:$!&|`]"
+_VALUE_TOKEN = r"[A-Za-z0-9_\-+/=.~%@:!&|`]"
 GENERIC_SECRET_PATTERNS = [
     re.compile(_KEY_PREFIX + r'"(?:[^"\\\n]|\\.){24,}"'),
     re.compile(_KEY_PREFIX + r"'(?:[^'\\\n]|\\.){24,}'"),
@@ -551,7 +552,7 @@ def _flow_scan_line(
                 quote = None
         elif ch == "#" and (idx == 0 or line[idx - 1] in " \t"):
             break
-        elif ch in ('"', "'", "`") and (
+        elif ch in ('"', "'") and (
             idx == 0 or line[idx - 1] in " \t:[{,=("
         ):
             quote = ch
@@ -668,7 +669,7 @@ def _scan_quoted(rest: str, delim: str) -> tuple[bool, str]:
 
 
 def _quote_state(rest: str) -> tuple[bool, str, bool]:
-    for delim in (_TQ_D, _TQ_S, '"', "'", "`"):
+    for delim in (_TQ_D, _TQ_S, '"', "'"):
         if rest.startswith(delim):
             closed, escaped_end = _scan_quote_line(rest[len(delim) :], delim, False)
             return (not closed), delim, escaped_end
@@ -699,7 +700,7 @@ def _is_inside_quotes(line: str, pos: int) -> bool:
                 quote = None
         elif ch == "#" and (idx == 0 or line[idx - 1] in " \t"):
             return False
-        elif ch in ('"', "'", "`") and (
+        elif ch in ('"', "'") and (
             idx == 0 or line[idx - 1] in " \t:=,[{("
         ):
             quote = ch
@@ -1123,7 +1124,12 @@ def pr_commits_for_cherrypick(api, workspace: str, pr: dict) -> list[str]:
             found, missing = pr_commits()
             if found and not missing:
                 return found
-            return list(reversed(chain))
+            if missing:
+                raise GitError(
+                    "PR commits are not available locally: " + ", ".join(missing)
+                    + "; cherry-pick it manually"
+                )
+            raise GitError("PR commit list is incomplete; cherry-pick it manually")
         if pull_commit_count <= 1:
             return [merge_sha]
         found, missing = pr_commits()
