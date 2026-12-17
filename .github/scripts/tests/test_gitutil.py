@@ -47,14 +47,21 @@ class ValidationTests(GitTestBase):
         fake_gh = "ghp_" + "1234567890abcdefghijklmnopqrstuvwxyz"
         fake_sk = "sk-" + "123456789012345678901234"
         self.assertTrue(gitutil.scan_secrets(f"diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1 @@\n+token = {fake_gh}\n"))
-        self.assertTrue(gitutil.scan_secrets("diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1 @@\n+-----BEGIN RSA PRIVATE KEY-----\n"))
+        fake_key_header = "-----BEGIN " + "RSA PRIVATE KEY-----"
+        self.assertTrue(gitutil.scan_secrets(f"diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1 @@\n+{fake_key_header}\n"))
         self.assertTrue(gitutil.scan_secrets('diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1 @@\n+api_key = "' + "a" * 30 + '"\n'))
         self.assertFalse(gitutil.scan_secrets("diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1 @@\n+normal code line\n+return value\n"))
         self.assertFalse(gitutil.scan_secrets(f"diff --git a/f b/f\n+++ b/f\n@@ -1 +0,0 @@\n-token = {fake_gh}\n"))
         self.assertTrue(gitutil.scan_secrets(f'diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1 @@\n++++token = "{fake_sk}"\n'))
-        diff = f"diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1 @@\n+{fake_gh}\n"
-        self.assertEqual(gitutil.scan_secrets(diff, {"f": {fake_gh}}), [])
+        generic_line = 'api_key = "' + "abcdefghijklmnopqrstuvwxyz123456" + '"'
+        diff = f"diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1 @@\n+{generic_line}\n"
+        self.assertEqual(gitutil.scan_secrets(diff, {"f": {generic_line}}), [])
+        high_conf_diff = f"diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1 @@\n+{fake_gh}\n"
+        self.assertTrue(gitutil.scan_secrets(high_conf_diff, {"f": {fake_gh}}))
         self.assertTrue(gitutil.scan_secrets("diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1,2 @@\n+password:\n+  \"" + "a" * 30 + "\""))
+        self.assertFalse(
+            gitutil.scan_secrets(f'diff --git a/f b/f\n+++ b/f\n@@ -0,0 +1 @@\n+APIKey: "CUBEPILOT_LLM_DEEPSEEK_V4_FLASH"\n')
+        )
 
     def test_diff_has_conflict_markers(self):
         self.write("file.txt", "line1\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> abc\nline3\n")

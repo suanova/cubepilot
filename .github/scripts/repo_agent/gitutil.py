@@ -13,21 +13,30 @@ BOT_NAME = "github-actions[bot]"
 BOT_EMAIL = "github-actions[bot]@users.noreply.github.com"
 ASSISTED_BY = "Assisted-by: Claude Code"
 
-SECRET_PATTERNS = [
+_VALUE_NOT_ENV_PLACEHOLDER = (
+    r"(?![A-Z][A-Z0-9_]*_[A-Z0-9_]*['\"]?(?:[^A-Za-z0-9_\-]|$))"
+    r"(?=[A-Za-z0-9_\-]*[a-z0-9])"
+)
+HIGH_CONFIDENCE_PATTERNS = [
     re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"),
     re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
     re.compile(r"AKIA[0-9A-Z]{16}"),
     re.compile(r"\bsk-[A-Za-z0-9_\-]{20,}\b"),
+]
+GENERIC_SECRET_PATTERNS = [
     re.compile(
-        r"(?i:api[_-]?key|secret|token|password)[ \t]*[:=][ \t]*['\"]"
-        r"(?=[A-Za-z0-9_\-]*[a-z0-9])[A-Za-z0-9_\-]{24,}['\"]"
+        r"""(?i:["']?(?:api[_-]?key|secret|token|password)["']?)[ \t]*[:=][ \t]*["']?"""
+        + _VALUE_NOT_ENV_PLACEHOLDER
+        + r"""[A-Za-z0-9_\-]{24,}["']?"""
     ),
 ]
+SECRET_PATTERNS = HIGH_CONFIDENCE_PATTERNS + GENERIC_SECRET_PATTERNS
 SECRET_MULTILINE_PATTERNS = [
     re.compile(
-        r"(?i:api[_-]?key|secret|token|password)[ \t]*:[ \t]*\n[ \t]*['\"]"
-        r"(?=[A-Za-z0-9_\-]*[a-z0-9])[A-Za-z0-9_\-]{24,}['\"]"
+        r"""(?i:["']?(?:api[_-]?key|secret|token|password)["']?)[ \t]*:[ \t]*\n[ \t]*["']?"""
+        + _VALUE_NOT_ENV_PLACEHOLDER
+        + r"""[A-Za-z0-9_\-]{24,}["']?"""
     ),
 ]
 
@@ -343,16 +352,24 @@ def scan_secrets(diff_text: str, allowed_lines: dict[str, set[str]] | None = Non
             continue
         content = line[1:].rstrip("\r")
         allowed = allowed_lines.get(current_file, set()) if allowed_lines is not None else set()
-        if allowed_lines is not None and content in allowed:
-            continue
-        added_by_file.setdefault(current_file, []).append(content)
+        is_allowed = allowed_lines is not None and content in allowed
+        added_by_file.setdefault(current_file, []).append((content, is_allowed))
     hits = []
-    all_lines = [line for lines in added_by_file.values() for line in lines]
-    for pattern in SECRET_PATTERNS:
+    all_lines = [line for lines in added_by_file.values() for line, _ in lines]
+    for pattern in HIGH_CONFIDENCE_PATTERNS:
         if any(pattern.search(line) for line in all_lines):
             hits.append(pattern.pattern)
+    untrusted_lines = [
+        line for lines in added_by_file.values() for line, is_allowed in lines if not is_allowed
+    ]
+    for pattern in GENERIC_SECRET_PATTERNS:
+        if any(pattern.search(line) for line in untrusted_lines):
+            hits.append(pattern.pattern)
     for pattern in SECRET_MULTILINE_PATTERNS:
-        if any(pattern.search("\n".join(lines)) for lines in added_by_file.values()):
+        if any(
+            pattern.search("\n".join(line for line, is_allowed in lines if not is_allowed))
+            for lines in added_by_file.values()
+        ):
             hits.append(pattern.pattern)
     return hits
 

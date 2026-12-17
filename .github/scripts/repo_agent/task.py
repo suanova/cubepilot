@@ -81,7 +81,7 @@ def _declared_paths(wt: str, result: dict) -> set[str]:
 
 def _stage_agent_changes(wt: str, result: dict) -> None:
     declared = _declared_paths(wt, result)
-    git(wt, "add", "-u", check=False)
+    git(wt, "add", "-u", check=True)
     for path in sorted(declared):
         git(wt, "--literal-pathspecs", "add", "--", path)
     staged_new = split_z(
@@ -439,7 +439,8 @@ def main() -> int:
         if diff_has_conflict_markers(wt, base_for_diff):
             raise TaskError("generated diff contains conflict markers")
         diff_text = git(wt, "diff", "--unified=0", f"{base_for_diff}...HEAD").stdout
-        allowed = allowed_lines_for_files(wt, files, [base_for_diff])
+        incoming_refs = commits_to_pick if action == "cherrypick" else []
+        allowed = allowed_lines_for_files(wt, files, [base_for_diff, *incoming_refs])
         hits = scan_secrets(diff_text, allowed)
         if hits:
             raise TaskError("possible secret detected in generated changes; refusing to push")

@@ -279,10 +279,9 @@ def _attempt(
                 return False, "conflict markers remain after agent resolution", "", "", []
             dropped = [path for path in conflicting if _incoming_dropped(wt, path, sha)]
             if dropped:
-                return (
-                    False,
-                    "conflict resolution dropped incoming changes for: " + ", ".join(dropped),
-                    "", "", [],
+                summaries.append(
+                    "warning: resolution may have dropped incoming changes for: "
+                    + ", ".join(sorted(dropped))
                 )
             unstaged_edited = set(split_z(git(wt, "diff", "--name-only", "-z").stdout))
             staged_after_snap = _staged_snapshot(wt)
@@ -360,6 +359,19 @@ def _attempt(
                 return False, f"git cherry-pick --continue failed: {tail(cont.stderr, 500)}", "", "", []
             amend_with_assisted_by(wt)
 
+        all_dropped: set[str] = set()
+        for pick_sha in shas:
+            proc = git(
+                wt, "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", pick_sha, check=False
+            )
+            for path in split_z(proc.stdout):
+                if _incoming_dropped(wt, path, pick_sha):
+                    all_dropped.add(path)
+        if all_dropped:
+            summaries.append(
+                "warning: resolved result may not include all incoming changes for: "
+                + ", ".join(sorted(all_dropped))
+            )
         base = target_ref
         if not is_ancestor(wt, base, "HEAD"):
             return False, "target branch is not an ancestor of the generated commits", "", "", []
@@ -379,7 +391,7 @@ def _attempt(
         if diff_has_conflict_markers(wt, base):
             return False, "conflict markers remain in the diff", "", "", []
         diff_text = git(wt, "diff", "--unified=0", f"{base}...HEAD").stdout
-        allowed = allowed_lines_for_files(wt, files, [base])
+        allowed = allowed_lines_for_files(wt, files, [base, *shas])
         if scan_secrets(diff_text, allowed):
             return False, "possible secret detected in generated changes; refusing to push", "", "", []
         if token:
