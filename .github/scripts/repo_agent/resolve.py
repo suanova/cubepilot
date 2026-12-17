@@ -103,6 +103,32 @@ def _staged_snapshot(wt: str) -> dict[str, list[str]]:
     return {path: sorted(entries) for path, entries in snap.items()}
 
 
+def _incoming_added_lines(wt: str, path: str, sha: str) -> list[str]:
+    proc = git(wt, "diff", "--unified=0", f"{sha}^", sha, "--", path, check=False)
+    if proc.returncode != 0:
+        return []
+    return [
+        line[1:].rstrip("\r")
+        for line in proc.stdout.splitlines()
+        if line.startswith("+") and not line.startswith("+++")
+    ]
+
+
+def _incoming_dropped(wt: str, path: str, sha: str) -> bool:
+    full = os.path.join(wt, path)
+    head_proc = git(wt, "show", f"HEAD:{path}", check=False, binary=True)
+    incoming_proc = git(wt, "show", f"{sha}:{path}", check=False, binary=True)
+    if not os.path.isfile(full):
+        return head_proc.returncode == 0 and incoming_proc.returncode == 0
+    if _file_matches_ref(wt, path, "HEAD") is not True:
+        return False
+    if head_proc.returncode != 0:
+        return False
+    head_lines = set(head_proc.stdout.decode("utf-8", "ignore").splitlines())
+    added = _incoming_added_lines(wt, path, sha)
+    return any(line not in head_lines for line in added)
+
+
 def _file_matches_ref(wt: str, path: str, ref: str) -> bool | None:
     proc = git(wt, "show", f"{ref}:{path}", check=False, binary=True)
     if proc.returncode != 0:
@@ -225,11 +251,7 @@ def _attempt(
             summaries.append(redact_secrets(result.get("summary", "")))
             if staged_file_has_conflict_markers(wt, conflicting):
                 return False, "conflict markers remain after agent resolution", "", "", []
-            dropped = [
-                path for path in conflicting
-                if _file_matches_ref(wt, path, "HEAD") is True
-                and _file_matches_ref(wt, path, sha) is False
-            ]
+            dropped = [path for path in conflicting if _incoming_dropped(wt, path, sha)]
             if dropped:
                 return (
                     False,
@@ -401,7 +423,8 @@ def _try_attempt(
             "verification command failed",
             "conflict markers remain",
             "conflict resolution for ",
-            "conflict resolution dropped incoming changes for ",
+            "conflict resolution dropped incoming changes for",
+            "resolved_files lists gitignored path",
             "target branch moved during cherry-pick",
             "resolved_files must list files",
             "unmerged index entries remain",

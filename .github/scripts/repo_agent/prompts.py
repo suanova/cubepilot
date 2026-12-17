@@ -26,7 +26,7 @@ Final response requirements:
 - For "success" with normal code work, set action="task", pr_title, and pr_body.
 - For "success" with a cherry-pick request, set action="cherrypick" and target_branch.
 - In resolved_files, list repo-relative paths for files you created (and files modified during conflict
-  resolution). Remove temporary/scratch files before finishing.
+  resolution). Do not create or list files matched by .gitignore, and do not create temporary/scratch files.
 """
 
 
