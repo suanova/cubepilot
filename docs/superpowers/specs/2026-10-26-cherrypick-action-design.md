@@ -1,5 +1,7 @@
 # Cherry-pick a merged PR to another branch by comment
 
+> Superseded: the workflow is now `.github/workflows/repo-agent.yaml` (comment-driven repo agent); this document describes the original `/cherrypick`-only implementation.
+
 ## Problem
 
 Main is the only branch that receives fixes. Once a release branch (`release-2.0`)

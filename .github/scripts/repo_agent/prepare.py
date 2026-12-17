@@ -1,0 +1,176 @@
+"""Validate a comment command and emit parsed outputs for the workflow."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import sys
+
+from .commands import CHERRYPICK_COMMANDS, CommandError, parse_comment
+from .github_api import GitHub, GitHubError
+from .gitutil import branch_exists_remote, validate_branch_name
+
+
+def _write_outputs(values: dict[str, str]) -> None:
+    path = os.environ.get("GITHUB_OUTPUT")
+    if not path:
+        for key, value in values.items():
+            print(f"{key}={value}")
+        return
+    with open(path, "a", encoding="utf-8") as fh:
+        for key, value in values.items():
+            if "\n" in value:
+                raise ValueError(f"output {key} contains a newline")
+            fh.write(f"{key}={value}\n")
+
+
+def _reject(api: GitHub, number: int, body: str) -> None:
+    print(body)
+    try:
+        api.post_comment(number, body)
+    except GitHubError as exc:
+        print(f"could not post rejection comment: {exc}", file=sys.stderr)
+
+
+def main() -> int:
+    token = os.environ.get("GH_TOKEN", "")
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    event_path = os.environ.get("GITHUB_EVENT_PATH", "")
+    workspace = os.environ.get("GITHUB_WORKSPACE", os.getcwd())
+    if not token or not repo or not event_path:
+        print("missing GH_TOKEN, GITHUB_REPOSITORY, or GITHUB_EVENT_PATH", file=sys.stderr)
+        return 1
+
+    with open(event_path, encoding="utf-8") as fh:
+        event = json.load(fh)
+    issue = event.get("issue", {})
+    comment = event.get("comment", {})
+    user = comment.get("user", {})
+    actor = user.get("login", "")
+    if not actor or user.get("type") == "Bot" or actor.endswith("[bot]"):
+        return 0
+    number = int(issue.get("number") or comment.get("issue_url", "").rsplit("/", 1)[-1])
+    body = comment.get("body", "")
+    is_pr = "pull_request" in issue
+
+    api = GitHub(token, repo)
+    parse_error: CommandError | None = None
+    command = None
+    try:
+        command = parse_comment(body)
+    except CommandError as exc:
+        parse_error = exc
+    if parse_error is None and command is None:
+        return 0
+
+    try:
+        permission = api.get_permission(actor)
+    except GitHubError as exc:
+        print(f"permission lookup failed for {actor}: {exc}", file=sys.stderr)
+        return 0
+    if permission not in ("admin", "maintain", "write"):
+        return 0
+    if parse_error is not None:
+        prefix = (
+            "Cherry-pick skipped"
+            if body.lstrip("\ufeff \t\r\n").startswith(CHERRYPICK_COMMANDS)
+            else "Task skipped"
+        )
+        _reject(api, number, f"{prefix}: {parse_error}")
+        return 0
+    assert command is not None
+
+    if command.kind == "cherrypick":
+        if not is_pr:
+            _reject(api, number, "Cherry-pick skipped: only PR comments can be cherry-picked.")
+            return 0
+        try:
+            pr = api.get_pull(number)
+        except GitHubError as exc:
+            _reject(api, number, f"Cherry-pick skipped: could not load PR #{number}: {exc}")
+            return 0
+        if not pr.get("merged_at"):
+            _reject(api, number, f"Cherry-pick skipped: PR #{number} is not merged.")
+            return 0
+        base = (pr.get("base") or {}).get("ref", "")
+        if base != "main":
+            _reject(
+                api,
+                number,
+                f"Cherry-pick skipped: only PRs merged into main can be cherry-picked (this one targets '{base}').",
+            )
+            return 0
+        head = (pr.get("head") or {}).get("ref", "")
+        for target in command.targets:
+            if target == "main":
+                _reject(api, number, "Cherry-pick skipped: cannot cherry-pick into main")
+                return 0
+            if not validate_branch_name(target, workspace):
+                _reject(api, number, f"Cherry-pick skipped: '{target}' is not a valid branch name")
+                return 0
+            if target == head:
+                _reject(
+                    api,
+                    number,
+                    f"Cherry-pick skipped: '{target}' matches this PR's head branch; "
+                    "the cherry-pick action would skip it.",
+                )
+                return 0
+            try:
+                exists = branch_exists_remote(repo, token, target)
+            except Exception as exc:  # noqa: BLE001
+                _reject(api, number, f"Cherry-pick skipped: could not verify target branch '{target}': {exc}")
+                return 0
+            if not exists:
+                _reject(api, number, f"Cherry-pick skipped: target branch '{target}' does not exist.")
+                return 0
+        _write_outputs(
+            {
+                "command": "cherrypick",
+                "trigger": "cherrypick",
+                "targets": " ".join(command.targets),
+                "instruction_b64": "",
+                "base_branch": "main",
+            }
+        )
+        return 0
+
+    # @suanova-bot mention
+    llm_base_url = os.environ.get("LLM_BASE_URL", "")
+    llm_model = os.environ.get("LLM_MODEL", "")
+    llm_api_key_set = os.environ.get("LLM_API_KEY_SET")
+    if llm_api_key_set is None:
+        llm_api_key_set = "true" if os.environ.get("LLM_API_KEY") else "false"
+    if not (llm_base_url and llm_model and llm_api_key_set == "true"):
+        _reject(
+            api,
+            number,
+            "Task skipped: LLM is not configured "
+            "(set repository variables AGENT_LLM_BASE_URL and AGENT_LLM_MODEL and secret AGENT_LLM_API_KEY).",
+        )
+        return 0
+    base_branch = "main"
+    try:
+        if is_pr:
+            pr = api.get_pull(number)
+            base_branch = (pr.get("base") or {}).get("ref") or "main"
+        else:
+            base_branch = api.get_repo().get("default_branch") or "main"
+    except GitHubError as exc:
+        _reject(api, number, f"Task skipped: could not load repo context: {exc}")
+        return 0
+    _write_outputs(
+        {
+            "command": "task",
+            "trigger": command.trigger,
+            "targets": "",
+            "instruction_b64": base64.b64encode(command.instruction.encode("utf-8")).decode("ascii"),
+            "base_branch": base_branch,
+        }
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,211 @@
+# Comment-driven repo agent: /cherrypick | /cherry-pick <branch>..., @suanova-bot <instruction>.
+# Write-access commenters only; cherry-picks keep -x, agent PRs are drafts, nothing auto-merges.
+# Conflicts are auto-resolved by the agent when LLM config exists; otherwise reported on the source PR.
+
+name: repo-agent
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+concurrency:
+  group: repo-agent-${{ github.event.issue.number }}
+  cancel-in-progress: false
+  # Workflow-level concurrency also sees ordinary comments (including the bot's
+  # own summary); the default single pending slot would let a later one cancel a queued run.
+  queue: max
+
+jobs:
+  prepare:
+    name: Validate command
+    # PR conversation comments (gh pr comment) need pull-requests:write, not
+    # only issues:write.
+    permissions:
+      contents: read
+      pull-requests: write   # PR conversation comments
+      issues: write          # issue comments and PR conversation comments
+    if: >
+      github.event.comment.user.type != 'Bot' &&
+      !endsWith(github.event.comment.user.login, '[bot]') &&
+      (contains(github.event.comment.body, '/cherrypick') ||
+       contains(github.event.comment.body, '/cherry-pick') ||
+       contains(github.event.comment.body, '@suanova-bot'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      command: ${{ steps.validate.outputs.command }}
+      trigger: ${{ steps.validate.outputs.trigger }}
+      targets: ${{ steps.validate.outputs.targets }}
+      instruction_b64: ${{ steps.validate.outputs.instruction_b64 }}
+      base_branch: ${{ steps.validate.outputs.base_branch }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Validate comment
+        id: validate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LLM_BASE_URL: ${{ vars.AGENT_LLM_BASE_URL }}
+          LLM_MODEL: ${{ vars.AGENT_LLM_MODEL }}
+          LLM_API_KEY_SET: ${{ secrets.AGENT_LLM_API_KEY != '' }}
+        run: python3 .github/scripts/repo_agent.py prepare
+
+  cherrypick:
+    name: Cherry-pick to ${{ needs.prepare.outputs.targets }}
+    needs: prepare
+    if: needs.prepare.outputs.command == 'cherrypick'
+    permissions: {}   # writes only through the App token
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - name: Record job start time
+        run: echo "JOB_STARTED_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      # A PR opened with GITHUB_TOKEN triggers no workflows, so its CI would
+      # never run. contents:write lets the push through; pull-requests:write
+      # lets the action create PRs and comment on the source PR.
+      - name: Mint SUANOVA_BOT token
+        id: app-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ vars.SUANOVA_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.SUANOVA_BOT_APP_PRIVATE_KEY }}
+          owner: suanova
+          repositories: cubepilot
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write
+
+      # git push authenticates through the checkout credentials, not the
+      # action's github_token, so the App token has to go here too.
+      - uses: actions/checkout@v7
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          fetch-depth: 0
+
+      - name: Create cherry-pick PRs
+        id: backport
+        uses: korthout/backport-action@ad272ff24e4a8593bf18a951a154ae6af93b26b8 # v4
+        with:
+          github_token: ${{ steps.app-token.outputs.token }}
+          source_pr_number: ${{ github.event.issue.number }}
+          target_branches: ${{ needs.prepare.outputs.targets }}
+          cherry_picking: auto
+          branch_name: 'cherrypick-${pull_number}-to-${target_branch}'
+          pull_title: '[cherrypick ${target_branch}] ${pull_title}'
+          comment_style: summary
+          # Only the validated command targets: label-derived targets would
+          # bypass the prepare job (e.g. a "backport main" label).
+          label_pattern: ''
+
+      # backport-action may leave the workspace checked out on the target
+      # branch; restore the workflow commit so the resolver runs trusted code.
+      - name: Restore workflow commit after backport action
+        if: steps.backport.outputs.was_successful == 'false'
+        run: git -c core.hooksPath=/dev/null checkout --force --detach "$GITHUB_SHA"
+
+      # backport-action reports the failure but not the conflicting files.
+      # Replay the failed targets, let the agent resolve conflicts, and open
+      # draft PRs (or report the failure with conflicting files).
+      - name: Remove checkout credentials before agent runs
+        if: steps.backport.outputs.was_successful == 'false'
+        run: |
+          set -euo pipefail
+          git config --local --unset-all 'http.https://github.com/.extraheader' || true
+          git config --global --unset-all 'http.https://github.com/.extraheader' || true
+
+
+      - name: Set up Node for Claude Code CLI
+        if: >
+          steps.backport.outputs.was_successful == 'false' &&
+          vars.AGENT_LLM_BASE_URL != '' && vars.AGENT_LLM_MODEL != ''
+        continue-on-error: true
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Install Claude Code CLI
+        if: >
+          steps.backport.outputs.was_successful == 'false' &&
+          vars.AGENT_LLM_BASE_URL != '' && vars.AGENT_LLM_MODEL != ''
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/claude-cli" --no-audit --no-fund @anthropic-ai/claude-code@2.1.348
+
+      - name: Resolve cherry-pick conflicts
+        if: steps.backport.outputs.was_successful == 'false'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+          TARGETS: ${{ steps.backport.outputs.was_successful_by_target }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          LLM_BASE_URL: ${{ vars.AGENT_LLM_BASE_URL }}
+          LLM_MODEL: ${{ vars.AGENT_LLM_MODEL }}
+          LLM_API_KEY: ${{ secrets.AGENT_LLM_API_KEY }}
+          CLAUDE_BIN: ${{ runner.temp }}/claude-cli/node_modules/.bin/claude
+        run: python3 .github/scripts/repo_agent.py resolve
+
+  agent:
+    name: Run agent task
+    needs: prepare
+    if: needs.prepare.outputs.command == 'task'
+    permissions:
+      issues: write         # GITHUB_TOKEN posts comments (the App has no issues permission)
+      pull-requests: write  # PR conversation comments
+      checks: read          # expose CI check results to the agent
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - name: Record job start time
+        run: echo "JOB_STARTED_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - name: Mint SUANOVA_BOT token
+        id: app-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ vars.SUANOVA_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.SUANOVA_BOT_APP_PRIVATE_KEY }}
+          owner: suanova
+          repositories: cubepilot
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write
+
+      - uses: actions/checkout@v7
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          fetch-depth: 0
+          persist-credentials: false
+
+
+      - name: Set up Node for Claude Code CLI
+        continue-on-error: true
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Install Claude Code CLI
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/claude-cli" --no-audit --no-fund @anthropic-ai/claude-code@2.1.348
+
+      - name: Run agent task
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          COMMENT_TOKEN: ${{ github.token }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          TRIGGER: ${{ needs.prepare.outputs.trigger }}
+          INSTRUCTION_B64: ${{ needs.prepare.outputs.instruction_b64 }}
+          BASE_BRANCH: ${{ needs.prepare.outputs.base_branch }}
+          LLM_BASE_URL: ${{ vars.AGENT_LLM_BASE_URL }}
+          LLM_MODEL: ${{ vars.AGENT_LLM_MODEL }}
+          LLM_API_KEY: ${{ secrets.AGENT_LLM_API_KEY }}
+          CLAUDE_BIN: ${{ runner.temp }}/claude-cli/node_modules/.bin/claude
+        run: python3 .github/scripts/repo_agent.py task
