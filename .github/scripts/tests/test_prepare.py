@@ -13,14 +13,17 @@ from repo_agent import prepare
 
 
 class FakeGitHub:
-    def __init__(self, permission="write", pull=None, issue=None, repo=None):
+    def __init__(self, permission="write", pull=None, issue=None, repo=None, comments=None):
         self.permission = permission
         self.pull = pull or {}
         self.issue = issue or {}
         self.repo = repo or {"default_branch": "main"}
         self.comments = []
+        self.issue_comments = comments or []
 
     def get_permission(self, actor):
+        if isinstance(self.permission, dict):
+            return self.permission.get(actor, "none")
         return self.permission
 
     def get_pull(self, number):
@@ -28,6 +31,9 @@ class FakeGitHub:
 
     def get_repo(self):
         return self.repo
+
+    def list_issue_comments(self, number):
+        return self.issue_comments
 
     def post_comment(self, number, body):
         self.comments.append(body)
@@ -102,12 +108,61 @@ class PrepareTests(unittest.TestCase):
         self.assertEqual(out["command"], "cherrypick")
         self.assertEqual(out["targets"], "release-2.0 release-2.1")
 
-    def test_cherrypick_unmerged_rejected(self):
+    def test_cherrypick_unmerged_closed_rejected(self):
         self.write_event("/cherrypick release-2.0")
-        gh = FakeGitHub(pull={"merged_at": None, "base": {"ref": "main"}, "head": {"ref": "f"}})
+        gh = FakeGitHub(
+            pull={"merged_at": None, "state": "closed", "base": {"ref": "main"}, "head": {"ref": "f"}}
+        )
         self.assertEqual(self.run_prepare(gh), 0)
         self.assertEqual(self.outputs(), {})
         self.assertIn("not merged", gh.comments[0])
+
+    def test_cherrypick_open_pr_queued(self):
+        self.write_event("/cherrypick release-2.0")
+        gh = FakeGitHub(
+            pull={"merged_at": None, "state": "open", "base": {"ref": "main"}, "head": {"ref": "f"}}
+        )
+        self.assertEqual(self.run_prepare(gh), 0)
+        self.assertEqual(self.outputs(), {})
+        self.assertIn("queued", gh.comments[0])
+
+    def test_merge_event_collects_queued_targets(self):
+        pr = {
+            "number": 7,
+            "merged": True,
+            "merged_at": "2026-01-02T00:00:00Z",
+            "base": {"ref": "main"},
+            "head": {"ref": "feature"},
+        }
+        with open(self.event_path, "w", encoding="utf-8") as fh:
+            json.dump({"action": "closed", "pull_request": pr}, fh)
+        issue_comments = [
+            {
+                "user": {"login": "alice", "type": "User"},
+                "created_at": "2026-01-01T00:00:00Z",
+                "body": '/cherrypick "release-2.0" release-2.0',
+            },
+            {
+                "user": {"login": "bob", "type": "User"},
+                "created_at": "2026-01-01T01:00:00Z",
+                "body": "/cherry-pick release-2.1",
+            },
+            {
+                "user": {"login": "alice", "type": "User"},
+                "created_at": "2026-01-03T00:00:00Z",
+                "body": "/cherrypick release-2.2",
+            },
+            {
+                "user": {"login": "bot-user[bot]", "type": "Bot"},
+                "created_at": "2026-01-01T00:00:00Z",
+                "body": "/cherrypick release-2.3",
+            },
+        ]
+        gh = FakeGitHub(permission={"alice": "write", "bob": "read"}, comments=issue_comments)
+        self.assertEqual(self.run_prepare(gh), 0)
+        out = self.outputs()
+        self.assertEqual(out["command"], "cherrypick")
+        self.assertEqual(out["targets"], "release-2.0")
 
     def test_unauthorized_silent(self):
         self.write_event("/cherrypick release-2.0")

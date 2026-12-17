@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from datetime import datetime
 import json
 import os
 import sys
@@ -25,6 +26,72 @@ def _write_outputs(values: dict[str, str]) -> None:
             fh.write(f"{key}={value}\n")
 
 
+def _parse_timestamp(value: str) -> datetime:
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def _handle_merge_event(api: GitHub, repo: str, token: str, workspace: str, pr: dict) -> int:
+    if not pr.get("merged"):
+        return 0
+    number = int(pr["number"])
+    base = (pr.get("base") or {}).get("ref", "")
+    if base != "main":
+        return 0
+    head = (pr.get("head") or {}).get("ref", "")
+    merged_at = pr.get("merged_at")
+    merged_ts = _parse_timestamp(merged_at) if merged_at else None
+    targets: list[str] = []
+    permissions: dict[str, str] = {}
+    for comment in api.list_issue_comments(number):
+        user = comment.get("user") or {}
+        login = user.get("login", "")
+        if not login or user.get("type") == "Bot" or login.endswith("[bot]"):
+            continue
+        created_at = comment.get("created_at")
+        if merged_ts and created_at:
+            try:
+                if _parse_timestamp(created_at) >= merged_ts:
+                    continue
+            except ValueError:
+                continue
+        if login not in permissions:
+            try:
+                permissions[login] = api.get_permission(login)
+            except GitHubError:
+                permissions[login] = "none"
+        if permissions[login] not in ("admin", "maintain", "write"):
+            continue
+        try:
+            command = parse_comment(comment.get("body", ""))
+        except CommandError:
+            continue
+        if command is None or command.kind != "cherrypick":
+            continue
+        for target in command.targets:
+            if target in targets or target == "main" or target == head:
+                continue
+            if not validate_branch_name(target, workspace):
+                continue
+            try:
+                if not branch_exists_remote(repo, token, target):
+                    continue
+            except Exception:  # noqa: BLE001
+                continue
+            targets.append(target)
+    if not targets:
+        return 0
+    _write_outputs(
+        {
+            "command": "cherrypick",
+            "trigger": "cherrypick",
+            "targets": " ".join(targets),
+            "instruction_b64": "",
+            "base_branch": "main",
+        }
+    )
+    return 0
+
+
 def _reject(api: GitHub, number: int, body: str) -> None:
     print(body)
     try:
@@ -44,6 +111,10 @@ def main() -> int:
 
     with open(event_path, encoding="utf-8") as fh:
         event = json.load(fh)
+    if "pull_request" in event and "comment" not in event:
+        if event.get("action") != "closed":
+            return 0
+        return _handle_merge_event(GitHub(token, repo), repo, token, workspace, event["pull_request"])
     issue = event.get("issue", {})
     comment = event.get("comment", {})
     user = comment.get("user", {})
@@ -90,9 +161,6 @@ def main() -> int:
         except GitHubError as exc:
             _reject(api, number, f"Cherry-pick skipped: could not load PR #{number}: {exc}")
             return 0
-        if not pr.get("merged_at"):
-            _reject(api, number, f"Cherry-pick skipped: PR #{number} is not merged.")
-            return 0
         base = (pr.get("base") or {}).get("ref", "")
         if base != "main":
             _reject(
@@ -125,6 +193,20 @@ def main() -> int:
             if not exists:
                 _reject(api, number, f"Cherry-pick skipped: target branch '{target}' does not exist.")
                 return 0
+        if not pr.get("merged_at"):
+            if pr.get("state") == "open":
+                message = (
+                    f"Cherry-pick queued: will run after PR #{number} is merged "
+                    f"(targets: {', '.join(command.targets)})."
+                )
+                print(message)
+                try:
+                    api.post_comment(number, message)
+                except GitHubError as exc:
+                    print(f"could not post queued comment: {exc}", file=sys.stderr)
+                return 0
+            _reject(api, number, f"Cherry-pick skipped: PR #{number} is not merged.")
+            return 0
         _write_outputs(
             {
                 "command": "cherrypick",
