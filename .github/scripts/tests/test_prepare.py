@@ -1,25 +1,31 @@
 import base64
+import io
 import json
 import os
 import shutil
 import sys
 import tempfile
 import unittest
+import urllib.error
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from repo_agent import prepare
+from repo_agent.github_api import GitHub, GitHubError
 
 
 class FakeGitHub:
-    def __init__(self, permission="write", pull=None, issue=None, repo=None, comments=None):
+    def __init__(
+        self, permission="write", pull=None, issue=None, repo=None, comments=None, update_error=False
+    ):
         self.permission = permission
         self.pull = pull or {}
         self.issue = issue or {}
         self.repo = repo or {"default_branch": "main"}
         self.comments = []
         self.issue_comments = comments or []
+        self.update_error = update_error
 
     def get_permission(self, actor):
         if isinstance(self.permission, dict):
@@ -39,6 +45,8 @@ class FakeGitHub:
         self.comments.append(body)
 
     def update_comment(self, comment_id, body):
+        if self.update_error:
+            raise GitHubError(502, "bad gateway")
         for comment in self.issue_comments:
             if comment.get("id") == comment_id:
                 comment["body"] = body
@@ -281,6 +289,73 @@ class PrepareTests(unittest.TestCase):
                 prepare.main()
         self.assertIn("repo-agent-queue:", issue_comments[0]["body"])
         self.assertIn("repo-agent-queue:", issue_comments[1]["body"])
+
+    def test_merge_event_branch_error_drops_entry_targets(self):
+        pr = {
+            "number": 7,
+            "merged": True,
+            "base": {"ref": "main"},
+            "head": {"ref": "feature"},
+        }
+        with open(self.event_path, "w", encoding="utf-8") as fh:
+            json.dump({"action": "closed", "pull_request": pr}, fh)
+        marker = prepare._encode_queue_marker(11, ["release-2.0", "release-2.1"], "alice")
+        issue_comments = [
+            {"id": 21, "user": {"login": "github-actions[bot]", "type": "Bot"}, "body": marker}
+        ]
+        gh = FakeGitHub(permission={"alice": "write"}, comments=issue_comments)
+        with mock.patch.object(prepare, "GitHub", return_value=gh), mock.patch.object(
+            prepare, "branch_exists_remote", side_effect=[True, RuntimeError("boom")]
+        ):
+            rc = prepare.main()
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.outputs(), {})
+        self.assertIn("repo-agent-queue:", issue_comments[0]["body"])
+
+    def test_merge_event_consumption_failure_fails(self):
+        pr = {
+            "number": 7,
+            "merged": True,
+            "base": {"ref": "main"},
+            "head": {"ref": "feature"},
+        }
+        with open(self.event_path, "w", encoding="utf-8") as fh:
+            json.dump({"action": "closed", "pull_request": pr}, fh)
+        marker = prepare._encode_queue_marker(11, ["release-2.0"], "alice")
+        issue_comments = [
+            {"id": 21, "user": {"login": "github-actions[bot]", "type": "Bot"}, "body": marker}
+        ]
+        gh = FakeGitHub(permission={"alice": "write"}, comments=issue_comments, update_error=True)
+        self.assertEqual(self.run_prepare(gh), 1)
+        self.assertIn("repo-agent-queue:", issue_comments[0]["body"])
+
+    def test_merge_event_non_main_consumes_markers(self):
+        pr = {
+            "number": 7,
+            "merged": True,
+            "base": {"ref": "release-2.0"},
+            "head": {"ref": "feature"},
+        }
+        with open(self.event_path, "w", encoding="utf-8") as fh:
+            json.dump({"action": "closed", "pull_request": pr}, fh)
+        marker = prepare._encode_queue_marker(11, ["release-2.1"], "alice")
+        issue_comments = [
+            {"id": 21, "user": {"login": "github-actions[bot]", "type": "Bot"}, "body": marker}
+        ]
+        gh = FakeGitHub(permission={"alice": "write"}, comments=issue_comments)
+        self.assertEqual(self.run_prepare(gh), 0)
+        self.assertEqual(self.outputs(), {})
+        self.assertNotIn("repo-agent-queue:", issue_comments[0]["body"])
+        self.assertIn("processed", issue_comments[0]["body"])
+        self.assertTrue(any("not `main`" in c for c in gh.comments))
+
+    def test_permission_404_is_none(self):
+        api = GitHub("token", "owner/repo")
+        error = urllib.error.HTTPError(
+            "https://api.github.com", 404, "Not Found", {}, io.BytesIO(b'{"message":"Not Found"}')
+        )
+        with mock.patch("urllib.request.urlopen", side_effect=error):
+            self.assertEqual(api.get_permission("ghost"), "none")
 
     def test_issue_mention_uses_default_branch(self):
         self.write_event("@suanova-bot do the thing", is_pr=False)

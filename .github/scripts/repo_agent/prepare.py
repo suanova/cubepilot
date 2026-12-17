@@ -66,6 +66,19 @@ def _decode_queue_markers(comments: list[dict]) -> list[dict]:
     return entries
 
 
+def _consume_marker(api: GitHub, marker_id: int, marker_body: str) -> bool:
+    body = _QUEUE_MARKER_RE.sub("", marker_body).rstrip()
+    if body:
+        body += "\n\n"
+    body += "_(queued cherry-pick processed)_"
+    try:
+        api.update_comment(marker_id, body)
+    except GitHubError as exc:
+        print(f"could not mark queued comment consumed: {exc}", file=sys.stderr)
+        return False
+    return True
+
+
 def _handle_merge_event(api: GitHub, repo: str, token: str, workspace: str, pr: dict) -> int:
     if not pr.get("merged"):
         return 0
@@ -93,6 +106,10 @@ def _handle_merge_event(api: GitHub, repo: str, token: str, workspace: str, pr: 
             api.post_comment(number, message)
         except GitHubError as exc:
             print(f"could not post queue skip comment: {exc}", file=sys.stderr)
+        for entry in entries:
+            marker_id = entry.get("marker_comment_id")
+            if marker_id:
+                _consume_marker(api, int(marker_id), entry.get("marker_body", ""))
         return 0
     head = (pr.get("head") or {}).get("ref", "")
 
@@ -105,6 +122,7 @@ def _handle_merge_event(api: GitHub, repo: str, token: str, workspace: str, pr: 
         author = entry["author"]
         entry_targets = [str(t) for t in entry["targets"]]
         entry_error = False
+        targets_before = len(targets)
         if not author:
             skipped.append(f"queued request #{entry['comment_id']}: missing author")
         elif author not in permissions:
@@ -136,11 +154,13 @@ def _handle_merge_event(api: GitHub, repo: str, token: str, workspace: str, pr: 
                     except Exception as exc:  # noqa: BLE001
                         errors.append(f"could not verify target branch `{target}`: {exc}")
                         entry_error = True
-                        continue
+                        break
                     if not exists:
                         skipped.append(f"`{target}`: branch does not exist")
                         continue
                     targets.append(target)
+        if entry_error:
+            del targets[targets_before:]
         marker_id = entry.get("marker_comment_id")
         if not entry_error and marker_id:
             consumed.setdefault(int(marker_id), entry)
@@ -174,15 +194,12 @@ def _handle_merge_event(api: GitHub, repo: str, token: str, workspace: str, pr: 
             }
         )
     # Consume markers only after validation and dispatch succeed, so a timed-out prepare can be retried.
+    consume_failed = False
     for marker_id, entry in consumed.items():
-        body = _QUEUE_MARKER_RE.sub("", entry.get("marker_body", "")).rstrip()
-        if body:
-            body += "\n\n"
-        body += "_(queued cherry-pick processed)_"
-        try:
-            api.update_comment(marker_id, body)
-        except GitHubError as exc:
-            print(f"could not mark queued comment consumed: {exc}", file=sys.stderr)
+        if not _consume_marker(api, marker_id, entry.get("marker_body", "")):
+            consume_failed = True
+    if consume_failed:
+        return 1
     if not targets:
         return 1 if errors else 0
     return 0

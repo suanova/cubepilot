@@ -65,7 +65,11 @@ class GitHub:
 
     def get_permission(self, actor: str) -> str:
         encoded = urllib.parse.quote(actor, safe="")
-        data = self.request("GET", f"/repos/{self.repo}/collaborators/{encoded}/permission")
+        data = self.request(
+            "GET",
+            f"/repos/{self.repo}/collaborators/{encoded}/permission",
+            quiet_404=True,
+        )
         return (data or {}).get("permission", "none")
 
     def get_repo(self):
