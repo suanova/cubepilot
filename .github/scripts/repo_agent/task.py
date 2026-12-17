@@ -255,11 +255,13 @@ def main() -> int:
             raise TaskError(f"base branch '{base_branch}' was not found in the repository")
 
         commits_to_pick: list[str] = []
+        commits_error = ""
         if pr and pr.get("merged_at") and (pr.get("base") or {}).get("ref") == "main":
             try:
                 commits_to_pick = pr_commits_for_cherrypick(api, workspace, pr)
             except Exception as exc:  # noqa: BLE001
-                print(f"could not resolve PR commits for cherrypick context: {redact_secrets(str(exc))}")
+                commits_error = redact_secrets(str(exc))
+                print(f"could not resolve PR commits for cherrypick context: {commits_error}")
 
         source = _source_markdown(api, comment_api, number, is_pr, issue, pr, commits_to_pick)
         start_ref = base_ref
@@ -350,7 +352,10 @@ def main() -> int:
             if not resolve_ref(workspace, f"{target_ref}^{{commit}}"):
                 raise TaskError(f"target branch '{target}' does not exist")
             if not commits_to_pick:
-                raise TaskError("could not determine commits to cherry-pick for this PR")
+                raise TaskError(
+                    "could not determine commits to cherry-pick for this PR"
+                    + (f": {commits_error}" if commits_error else "")
+                )
             if (
                 has_tracked_changes(wt)
                 or git(wt, "ls-files", "--others", "--exclude-standard", "-z").stdout.strip("\0")

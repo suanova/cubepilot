@@ -118,12 +118,6 @@ jobs:
           git config --local --unset-all 'http.https://github.com/.extraheader' || true
           git config --global --unset-all 'http.https://github.com/.extraheader' || true
 
-      - name: Set up Go for repo commands
-        if: steps.backport.outputs.was_successful == 'false'
-        continue-on-error: true
-        uses: actions/setup-go@v7
-        with:
-          go-version: '1.26.10'
 
       - name: Set up Node for Claude Code CLI
         if: >
@@ -189,11 +183,6 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Set up Go for repo commands
-        continue-on-error: true
-        uses: actions/setup-go@v7
-        with:
-          go-version: '1.26.10'
 
       - name: Set up Node for Claude Code CLI
         continue-on-error: true

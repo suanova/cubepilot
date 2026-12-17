@@ -17,7 +17,9 @@ _KEY_CORE = (
     r"(?:api[_-]?keys?|secret[_-]?keys?|private[_-]?keys?|signing[_-]?keys?"
     r"|secrets?|tokens?|passwords?|passwds?)"
 )
-_KEY_NAMES = r"(?<![A-Za-z0-9_\-])[A-Za-z0-9_\-]*" + _KEY_CORE
+_KEY_SUFFIX = r"(?:[./][A-Za-z0-9_\-]+)*"
+_KEY_FULL = _KEY_CORE + _KEY_SUFFIX
+_KEY_NAMES = r"(?<![A-Za-z0-9_\-])[A-Za-z0-9_\-]*" + _KEY_FULL
 HIGH_CONFIDENCE_PATTERNS = [
     re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"),
     re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
@@ -44,7 +46,7 @@ SECRET_MULTILINE_PATTERNS = [
     ),
 ]
 _YAML_KEY_RE = re.compile(
-    r"""(?i)^[ \t]*(?:-[ \t]+)?["']?[A-Za-z0-9_./\-]*""" + _KEY_CORE + r"""["']?[ \t]*:"""
+    r"""(?i)^[ \t]*(?:-[ \t]+)?["']?[A-Za-z0-9_./\-]*""" + _KEY_FULL + r"""["']?[ \t]*:"""
 )
 _KEY_ASSIGN_RE = re.compile(r"""(?i:[\"']?(?:""" + _KEY_NAMES + r""")[\"']?)[ \t]*[:=][ \t]*""")
 _TQ_D = chr(34) * 3
@@ -472,6 +474,31 @@ def add_assisted_by_to_range(wt: str, base_ref: str) -> None:
             pass
 
 
+def _flow_scan_line(
+    line: str, depth: int, quote: str | None = None, escaped: bool = False
+) -> tuple[int, str | None, bool]:
+    idx = 0
+    while idx < len(line):
+        ch = line[idx]
+        if quote:
+            if quote == '"' and escaped:
+                escaped = False
+            elif quote == '"' and ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+        elif ch == "#":
+            break
+        elif ch in ('"', "'"):
+            quote = ch
+        elif ch in "{[":
+            depth += 1
+        elif ch in "}]":
+            depth -= 1
+        idx += 1
+    return depth, quote, escaped
+
+
 def _redact_pem(text: str) -> str:
     redacted = _PEM_COMPLETE_RE.sub("[REDACTED]", text)
     lines = redacted.splitlines(keepends=True)
@@ -642,14 +669,13 @@ def redact_secrets(text: str) -> str:
                 newline = line[len(stripped_line) :]
                 out.append(prefix + "[REDACTED]" + newline)
                 indent = line[: len(line) - len(line.lstrip(" \t"))]
+                after_indent = stripped_line[len(indent) :]
                 key_col = len(indent) + (
-                    2 if stripped_line[len(indent) :].startswith("- ") else 0
+                    len(after_indent) - len(after_indent.lstrip(" \t-"))
                 )
                 is_block_scalar = rest.startswith(("|", ">"))
-                flow_depth = (
-                    sum(rest.count(ch) for ch in "{[" ) - sum(rest.count(ch) for ch in "}]")
-                    if is_flow
-                    else 0
+                flow_depth, flow_quote, flow_escaped = (
+                    _flow_scan_line(rest, 0) if is_flow else (0, None, False)
                 )
                 quote = quote_delim if unterminated else None
                 escaped_state = quote_escaped
@@ -659,8 +685,12 @@ def redact_secrets(text: str) -> str:
                     nxt_newline = nxt[len(nxt.rstrip("\r\n")) :]
                     if flow_depth > 0:
                         out.append("[REDACTED]" + nxt_newline)
-                        flow_depth += sum(nxt.count(ch) for ch in "{[") - sum(nxt.count(ch) for ch in "}]")
+                        flow_depth, flow_quote, flow_escaped = _flow_scan_line(
+                            nxt, flow_depth, flow_quote, flow_escaped
+                        )
                         j += 1
+                        if flow_depth <= 0:
+                            break
                         continue
                     if quote is not None:
                         out.append("[REDACTED]" + nxt_newline)

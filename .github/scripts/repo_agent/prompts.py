@@ -138,7 +138,6 @@ How to act:
     orchestrator performs the cherry-pick and resolves conflicts automatically if needed.
   * If the target already contains the change, return status="answered" with a short explanation.
 - If something is ambiguous or missing, use needs_clarification instead of guessing.
-- The orchestrator runs any configured verification command after you finish.
 
 {SAFETY_RULES}
 {RESULT_RULES}"""

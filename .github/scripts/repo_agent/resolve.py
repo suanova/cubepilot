@@ -441,7 +441,6 @@ def _try_attempt(
         print(f"attempt {attempt} to {target} failed: {redact_secrets(last[1])}")
         retryable = last[1].startswith((
             "agent ",
-            "verification command failed",
             "conflict markers remain",
             "conflict resolution for ",
             "resolved_files lists gitignored path",
