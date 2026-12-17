@@ -170,9 +170,13 @@ def worktree_remove(workspace: str, path: str) -> None:
     git(workspace, "worktree", "prune", check=False)
 
 
+def split_z(output: str) -> list[str]:
+    return [item for item in output.split("\0") if item]
+
+
 def unmerged_files(wt: str) -> list[str]:
-    proc = git(wt, "diff", "--name-only", "--diff-filter=U")
-    return [line for line in proc.stdout.splitlines() if line.strip()]
+    proc = git(wt, "diff", "--name-only", "-z", "--diff-filter=U")
+    return split_z(proc.stdout)
 
 
 def has_unmerged_entries(wt: str) -> bool:
@@ -211,6 +215,19 @@ def _files_have_marker(wt: str, files: list[str], marker: re.Pattern) -> bool:
         except OSError:
             continue
     return False
+
+
+def has_conflict_stages(wt: str, path: str) -> bool:
+    proc = git(wt, "ls-files", "-u", "-z", "--", path)
+    stages = set()
+    for entry in split_z(proc.stdout):
+        meta, sep, _ = entry.partition("\t")
+        if not sep:
+            continue
+        parts = meta.split()
+        if len(parts) >= 3:
+            stages.add(parts[2])
+    return "2" in stages and "3" in stages
 
 
 def has_text_conflict_markers(wt: str, files: list[str]) -> bool:
@@ -327,10 +344,12 @@ def redact_secrets(text: str) -> str:
 def commit_already_applied(wt: str, base_ref: str, sha: str) -> bool:
     if is_ancestor(wt, sha, base_ref):
         return True
-    # A source commit with no file changes has nothing to cherry-pick.
-    file_diff = git(wt, "diff-tree", "--no-commit-id", "--name-only", "-r", sha, check=False)
-    if file_diff.returncode == 0 and not file_diff.stdout.strip():
-        return True
+    # A single-parent source commit with no file changes has nothing to cherry-pick.
+    parents = git(wt, "rev-list", "--parents", "-n", "1", sha, check=False).stdout.split()
+    if len(parents) == 2:
+        file_diff = git(wt, "diff", "--name-only", "-z", f"{sha}^", sha, check=False)
+        if file_diff.returncode == 0 and not file_diff.stdout.strip("\0"):
+            return True
     for ref in (base_ref, "HEAD"):
         proc = git(wt, "cherry", ref, sha, check=False)
         if proc.returncode == 0 and any(
@@ -340,7 +359,7 @@ def commit_already_applied(wt: str, base_ref: str, sha: str) -> bool:
             return True
     # A combined/edited version of the change may not match patch-id; test whether
     # the incoming diff can be reverse-applied to the current worktree.
-    patch = git(wt, "diff", f"{sha}^", sha, check=False)
+    patch = git(wt, "diff", "--binary", f"{sha}^", sha, check=False)
     if patch.returncode == 0 and patch.stdout.strip():
         applied = git(
             wt,
@@ -371,8 +390,8 @@ def delete_remote_branch(wt: str, repo: str, token: str, branch: str) -> None:
 
 
 def changed_files(wt: str, base_ref: str) -> list[str]:
-    proc = git(wt, "diff", "--name-only", f"{base_ref}...HEAD")
-    return [line for line in proc.stdout.splitlines() if line.strip()]
+    proc = git(wt, "diff", "--name-only", "-z", f"{base_ref}...HEAD")
+    return split_z(proc.stdout)
 
 
 def is_ancestor(wt: str, ancestor: str, rev: str = "HEAD") -> bool:

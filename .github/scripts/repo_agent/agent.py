@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 
@@ -168,30 +169,45 @@ def run_agent(
         "--no-session-persistence",
         "--restricted",
     ]
+    proc = None
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             cmd,
             cwd=cwd,
             env=env,
-            input=prompt,
-            text=True,
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            timeout=timeout,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            start_new_session=True,
         )
-    except subprocess.TimeoutExpired as exc:
-        raise AgentError(f"Claude CLI timed out after {timeout}s") from exc
+        try:
+            stdout, stderr = proc.communicate(input=prompt, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            raise AgentError(f"Claude CLI timed out after {timeout}s") from exc
+    except OSError as exc:
+        raise AgentError(f"could not start Claude CLI: {exc}") from exc
     finally:
         shutil.rmtree(home, ignore_errors=True)
 
     if proc.returncode != 0:
-        stderr = (proc.stderr or "").strip()[-2000:]
-        stdout = (proc.stdout or "").strip()[-2000:]
-        raise AgentError(f"Claude CLI exited with {proc.returncode}: {stderr or stdout}")
+        err = (stderr or "").strip()[-2000:]
+        out = (stdout or "").strip()[-2000:]
+        raise AgentError(f"Claude CLI exited with {proc.returncode}: {err or out}")
     try:
-        result = _extract_structured(proc.stdout or "")
+        result = _extract_structured(stdout or "")
     except AgentError:
-        if proc.stderr:
-            raise AgentError(f"{proc.stderr.strip()[-2000:]}")
+        if stderr:
+            raise AgentError(f"{stderr.strip()[-2000:]}")
         raise
     return validate_result(result)

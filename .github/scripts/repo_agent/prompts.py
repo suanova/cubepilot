@@ -88,7 +88,6 @@ def task_prompt(
     source_markdown: str,
     base_branch: str,
     commits_to_cherry_pick: list[str] | None = None,
-    available_refs: str = "origin/*",
     feedback: str = "",
 ) -> str:
     source_kind = "maintainer instruction"
@@ -124,8 +123,8 @@ How to act:
   and follow repository conventions that do not conflict with the safety rules below.
 - You have file read/edit/search tools only (no shell, build, git, or network commands); the
   orchestrator commits, validates, runs verification, and performs pushes/PRs.
-- You are in a detached worktree already based on origin/{base_branch}; remote-tracking refs
-  {available_refs} are fetched.
+- You are in a detached worktree based on origin/{base_branch}. PR changes are included above as
+  truncated patches; you cannot run git commands.
 - For a question or explanation request: investigate and return status="answered" with the reply in answer.
   Do not change files.
 - For a general code request (for example "finish the follow-up described in the PR description"):

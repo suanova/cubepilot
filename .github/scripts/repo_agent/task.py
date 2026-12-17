@@ -34,12 +34,13 @@ from .gitutil import (
     resolve_ref,
     rev_list,
     scan_secrets,
+    split_z,
     validate_branch_name,
     worktree_add,
     worktree_remove,
 )
 from .prompts import task_prompt
-from .resolve import _attempt
+from .resolve import _try_attempt
 from .util import issue_link, pr_link, run_url, run_verify_command, tail
 
 
@@ -80,23 +81,17 @@ def _stage_agent_changes(wt: str, result: dict) -> None:
     git(wt, "add", "-u", check=False)
     for path in sorted(declared):
         git(wt, "add", "--", path)
-    staged_new = [
-        line.strip()
-        for line in git(
-            wt, "diff", "--cached", "--name-only", "--no-renames", "--diff-filter=A"
-        ).stdout.splitlines()
-        if line.strip()
-    ]
+    staged_new = split_z(
+        git(
+            wt, "diff", "--cached", "--name-only", "-z", "--no-renames", "--diff-filter=A"
+        ).stdout
+    )
     undeclared = [path for path in staged_new if path not in declared]
     if undeclared:
         raise TaskError(
             "agent staged/committed new files not listed in resolved_files: " + ", ".join(undeclared[:20])
         )
-    untracked = [
-        line.strip()
-        for line in git(wt, "ls-files", "--others", "--exclude-standard").stdout.splitlines()
-        if line.strip()
-    ]
+    untracked = split_z(git(wt, "ls-files", "--others", "-z").stdout)
     if untracked:
         raise TaskError(
             "agent left untracked files not listed in resolved_files: " + ", ".join(untracked[:20])
@@ -265,9 +260,6 @@ def main() -> int:
 
         source = _source_markdown(api, comment_api, number, is_pr, issue, pr, commits_to_pick)
         wt = worktree_add(workspace, base_ref)
-        available_refs = "origin/*" + (
-            f" and refs/repo-agent/pr/{number}/head" if is_pr else ""
-        )
         prompt = task_prompt(
             repo=repo,
             trigger=trigger,
@@ -275,7 +267,6 @@ def main() -> int:
             source_markdown=source,
             base_branch=base_branch,
             commits_to_cherry_pick=commits_to_pick,
-            available_refs=available_refs,
         )
         try:
             result = run_agent(
@@ -333,13 +324,16 @@ def main() -> int:
                 raise TaskError(f"target branch '{target}' does not exist")
             if not commits_to_pick:
                 raise TaskError("could not determine commits to cherry-pick for this PR")
-            if (
-                has_tracked_changes(wt)
-                or git(wt, "ls-files", "--others", "--exclude-standard").stdout.strip()
-            ):
+            if has_tracked_changes(wt) or git(wt, "ls-files", "--others", "-z").stdout.strip("\0"):
                 raise TaskError("agent modified files during a cherry-pick request; expected orchestration only")
+            branch = f"cherrypick-{number}-to-{target}"
+            if branch_exists_remote(repo, token, branch):
+                existing = api.find_pulls_for_branch(branch)
+                link = pr_link(repo, existing[0]["number"]) if existing else f"`{branch}`"
+                comment(f"Task result not pushed: branch `{branch}` already exists. See {link}.")
+                return 0
             source_title = pr.get("title") or f"PR #{number}"
-            ok, state, new_wt, summary, resolved_list = _attempt(
+            ok, state, new_wt, summary, resolved_list = _try_attempt(
                 workspace,
                 repo,
                 target,
@@ -349,7 +343,6 @@ def main() -> int:
                 claude_bin,
                 llm,
                 verify_command,
-                "",
             )
             if not ok:
                 raise TaskError(f"cherry-pick failed: {state}")

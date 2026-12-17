@@ -21,6 +21,7 @@ from .gitutil import (
     diff_has_conflict_markers,
     fetch_refs,
     git,
+    has_conflict_stages,
     has_text_conflict_markers,
     has_unmerged_entries,
     identity_args,
@@ -32,6 +33,7 @@ from .gitutil import (
     resolve_ref,
     rev_list,
     scan_secrets,
+    split_z,
     staged_file_has_conflict_markers,
     unmerged_files,
     worktree_add,
@@ -88,8 +90,8 @@ def _clip(text: str, limit: int = 60000) -> str:
 
 def _staged_snapshot(wt: str) -> dict[str, list[str]]:
     snap: dict[str, list[str]] = {}
-    for line in git(wt, "ls-files", "-s").stdout.splitlines():
-        meta, sep, path = line.partition("\t")
+    for entry in split_z(git(wt, "ls-files", "-s", "-z").stdout):
+        meta, sep, path = entry.partition("\t")
         if not sep or not path:
             continue
         snap.setdefault(path, []).append(meta)
@@ -138,16 +140,25 @@ def _attempt(
             resolved_files.update(conflicting)
             if not (llm.get("base_url") and llm.get("model") and llm.get("api_key")):
                 return False, "auto-resolution is not configured (AGENT_LLM_BASE_URL / AGENT_LLM_MODEL / AGENT_LLM_API_KEY)", "", "", []
-            if not has_text_conflict_markers(wt, conflicting):
-                return False, "conflict has no text markers (binary or modify/delete); resolve manually", "", "", []
+            bad_conflicts = [
+                path for path in conflicting
+                if not has_conflict_stages(wt, path) or not has_text_conflict_markers(wt, [path])
+            ]
+            if bad_conflicts:
+                return (
+                    False,
+                    "conflict includes non-text or modify/delete entries that need manual resolution: "
+                    + ", ".join(bad_conflicts),
+                    "", "", [],
+                )
             pre_staged_snap = _staged_snapshot(wt)
-            pre_staged_new = {
-                line.strip()
-                for line in git(
-                    wt, "diff", "--cached", "--name-only", "--no-renames", "--diff-filter=A"
-                ).stdout.splitlines()
-                if line.strip()
-            }
+            pre_staged_new = set(
+                split_z(
+                    git(
+                        wt, "diff", "--cached", "--name-only", "-z", "--no-renames", "--diff-filter=A"
+                    ).stdout
+                )
+            )
             subjects = {}
             for commit_sha in shas:
                 if git(wt, "cat-file", "-e", f"{commit_sha}^{{commit}}", check=False).returncode == 0:
@@ -180,11 +191,7 @@ def _attempt(
             summaries.append(redact_secrets(result.get("summary", "")))
             if staged_file_has_conflict_markers(wt, conflicting):
                 return False, "conflict markers remain after agent resolution", "", "", []
-            unstaged_edited = {
-                line.strip()
-                for line in git(wt, "diff", "--name-only").stdout.splitlines()
-                if line.strip()
-            }
+            unstaged_edited = set(split_z(git(wt, "diff", "--name-only", "-z").stdout))
             staged_after_snap = _staged_snapshot(wt)
             staged_changed = {
                 path
@@ -206,13 +213,11 @@ def _attempt(
                     return False, f"resolved_files must list files, not directories: {rel}", "", "", []
                 if os.path.isfile(full) or os.path.islink(full):
                     declared.add(norm)
-            staged_new = [
-                line.strip()
-                for line in git(
-                    wt, "diff", "--cached", "--name-only", "--no-renames", "--diff-filter=A"
-                ).stdout.splitlines()
-                if line.strip()
-            ]
+            staged_new = split_z(
+                git(
+                    wt, "diff", "--cached", "--name-only", "-z", "--no-renames", "--diff-filter=A"
+                ).stdout
+            )
             undeclared_staged = [
                 path for path in staged_new
                 if path not in declared and path not in pre_staged_new
@@ -227,7 +232,7 @@ def _attempt(
             for norm in sorted(declared):
                 git(wt, "add", "--", norm)
                 resolved_files.add(norm)
-            untracked = git(wt, "ls-files", "--others", "--exclude-standard").stdout.splitlines()
+            untracked = split_z(git(wt, "ls-files", "--others", "-z").stdout)
             if untracked:
                 return (
                     False,
