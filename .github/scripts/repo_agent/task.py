@@ -243,7 +243,7 @@ def main() -> int:
         try:
             comment_api.post_comment(number, _clip(redact_secrets(body), 60000))
         except GitHubError as exc:
-            print(f"could not post comment: {exc}", file=sys.stderr)
+            print(f"could not post comment: {redact_secrets(str(exc))}", file=sys.stderr)
 
     try:
         issue = comment_api.get_issue(number)
@@ -260,7 +260,7 @@ def main() -> int:
             try:
                 commits_to_pick = pr_commits_for_cherrypick(api, workspace, pr)
             except Exception as exc:  # noqa: BLE001
-                print(f"could not resolve PR commits for cherrypick context: {exc}")
+                print(f"could not resolve PR commits for cherrypick context: {redact_secrets(str(exc))}")
 
         source = _source_markdown(api, comment_api, number, is_pr, issue, pr, commits_to_pick)
         start_ref = base_ref
@@ -378,7 +378,7 @@ def main() -> int:
                 token,
             )
             if not ok:
-                if "nothing to cherry-pick" in state:
+                if state.startswith("nothing to cherry-pick"):
                     comment(
                         f"Cherry-pick not needed: the change from #{number} is already present on `{target}`."
                     )

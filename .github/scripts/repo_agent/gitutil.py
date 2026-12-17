@@ -17,7 +17,7 @@ _KEY_CORE = (
     r"(?:api[_-]?keys?|secret[_-]?keys?|private[_-]?keys?|signing[_-]?keys?"
     r"|secrets?|tokens?|passwords?|passwds?)"
 )
-_KEY_NAMES = r"(?<![A-Za-z0-9_/?&=.-])[A-Za-z0-9_\-]*" + _KEY_CORE
+_KEY_NAMES = r"(?<![A-Za-z0-9_\-])[A-Za-z0-9_\-]*" + _KEY_CORE
 HIGH_CONFIDENCE_PATTERNS = [
     re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"),
     re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
@@ -599,8 +599,8 @@ def _redact_line_secrets(line: str) -> str:
             continue
         quote_delim = next((d for d in (_TQ_D, _TQ_S, '"', "'") if rest.startswith(d)), "")
         if quote_delim:
-            closed, value = _scan_quoted(rest, quote_delim)
-            if not closed or len(value) >= 24:
+            _, value = _scan_quoted(rest, quote_delim)
+            if len(value) >= 24:
                 return line[: match.start()] + "[REDACTED]" + newline
             continue
         token = rest.split()[0].rstrip(",;}")
@@ -648,7 +648,7 @@ def redact_secrets(text: str) -> str:
                     nxt_newline = nxt[len(nxt.rstrip("\r\n")) :]
                     if quote is not None:
                         out.append("[REDACTED]" + nxt_newline)
-                        closed, escaped_state = _scan_quote_line(nxt, quote, escaped_state)
+                        closed, _ = _scan_quote_line(nxt, quote, False)
                         if closed:
                             j += 1
                             break
@@ -660,8 +660,8 @@ def redact_secrets(text: str) -> str:
                         continue
                     nxt_indent = len(nxt) - len(nxt.lstrip(" \t"))
                     nxt_body = nxt.lstrip(" \t").rstrip("\r\n")
-                    if nxt_indent == key_col and nxt_body.startswith("#"):
-                        out.append(nxt)
+                    if nxt_body.startswith("#"):
+                        out.append(_redact_line_secrets(nxt))
                         j += 1
                         continue
                     if nxt_indent == key_col and nxt_body == "-":
@@ -682,6 +682,9 @@ def redact_secrets(text: str) -> str:
         if assign:
             rest = _strip_yaml_prefix(line[assign.end() :].strip())
             unterminated, quote_delim, quote_escaped = _quote_state(rest)
+            preceding = line[: assign.start()].rstrip()
+            if preceding and preceding[-1] in "?&=/":
+                unterminated = False
             if unterminated:
                 newline = line[len(stripped_line) :]
                 out.append(line[: assign.start()] + "[REDACTED]" + newline)
@@ -691,7 +694,7 @@ def redact_secrets(text: str) -> str:
                     nxt = lines[j]
                     nxt_newline = nxt[len(nxt.rstrip("\r\n")) :]
                     out.append("[REDACTED]" + nxt_newline)
-                    closed, escaped_state = _scan_quote_line(nxt, quote_delim, escaped_state)
+                    closed, _ = _scan_quote_line(nxt, quote_delim, False)
                     if closed:
                         j += 1
                         break

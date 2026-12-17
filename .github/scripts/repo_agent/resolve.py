@@ -597,7 +597,7 @@ def main() -> int:
             try:
                 api.post_comment(pr_number, _clip(redact_secrets("\n".join(lines))))
             except Exception as exc:  # noqa: BLE001
-                print(f"could not post failure comment: {exc}", file=sys.stderr)
+                print(f"could not post failure comment: {redact_secrets(str(exc))}", file=sys.stderr)
             continue
 
         branch = f"cherrypick-{pr_number}-to-{target}"
@@ -682,9 +682,9 @@ def main() -> int:
             try:
                 api.post_comment(pr_number, _clip(redact_secrets(comment)))
             except Exception as exc:  # noqa: BLE001
-                print(f"could not post success comment: {exc}", file=sys.stderr)
+                print(f"could not post success comment: {redact_secrets(str(exc))}", file=sys.stderr)
         except Exception as exc:  # noqa: BLE001
-            print(f"failed to open PR for {target}: {exc}", file=sys.stderr)
+            print(f"failed to open PR for {target}: {redact_secrets(str(exc))}", file=sys.stderr)
             try:
                 api.post_comment(
                     pr_number,
