@@ -102,6 +102,12 @@ jobs:
           # bypass the prepare job (e.g. a "backport main" label).
           label_pattern: ''
 
+      # backport-action may leave the workspace checked out on the target
+      # branch; restore the workflow commit so the resolver runs trusted code.
+      - name: Restore workflow commit after backport action
+        if: steps.backport.outputs.was_successful == 'false'
+        run: git -c core.hooksPath=/dev/null checkout --force --detach "$GITHUB_SHA"
+
       # backport-action reports the failure but not the conflicting files.
       # Replay the failed targets, let the agent resolve conflicts, and open
       # draft PRs (or report the failure with conflicting files).

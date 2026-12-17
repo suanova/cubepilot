@@ -640,6 +640,7 @@ def redact_secrets(text: str) -> str:
                 newline = line[len(stripped_line) :]
                 out.append(prefix + "[REDACTED]" + newline)
                 key_col = len(prefix)
+                is_block_scalar = rest.startswith(("|", ">"))
                 quote = quote_delim if unterminated else None
                 escaped_state = quote_escaped
                 j = i + 1
@@ -660,7 +661,7 @@ def redact_secrets(text: str) -> str:
                         continue
                     nxt_indent = len(nxt) - len(nxt.lstrip(" \t"))
                     nxt_body = nxt.lstrip(" \t").rstrip("\r\n")
-                    if nxt_body.startswith("#"):
+                    if nxt_body.startswith("#") and not is_block_scalar:
                         out.append(_redact_line_secrets(nxt))
                         j += 1
                         continue
