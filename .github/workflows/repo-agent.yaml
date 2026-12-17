@@ -57,7 +57,7 @@ jobs:
     if: needs.prepare.outputs.command == 'cherrypick'
     permissions: {}   # writes only through the App token
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 55
     steps:
       # A PR opened with GITHUB_TOKEN triggers no workflows, so its CI would
       # never run. contents:write lets the push through; pull-requests:write
@@ -154,7 +154,7 @@ jobs:
       pull-requests: write  # PR conversation comments
       checks: read          # expose CI check results to the agent
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 55
     steps:
       - name: Mint SUANOVA_BOT token
         id: app-token

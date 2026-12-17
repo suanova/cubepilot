@@ -117,7 +117,12 @@ def main() -> int:
                     "the cherry-pick action would skip it.",
                 )
                 return 0
-            if not branch_exists_remote(repo, token, target):
+            try:
+                exists = branch_exists_remote(repo, token, target)
+            except Exception as exc:  # noqa: BLE001
+                _reject(api, number, f"Cherry-pick skipped: could not verify target branch '{target}': {exc}")
+                return 0
+            if not exists:
                 _reject(api, number, f"Cherry-pick skipped: target branch '{target}' does not exist.")
                 return 0
         _write_outputs(

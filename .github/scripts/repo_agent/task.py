@@ -5,22 +5,18 @@ from __future__ import annotations
 import base64
 import os
 import random
-import re
 import string
 import sys
+import time
 
 from .agent import AgentError, run_agent
 from .github_api import GitHub, GitHubError
 from .gitutil import (
     BOT_EMAIL,
     BOT_NAME,
-    add_assisted_by_to_range,
     allowed_lines_for_files,
     branch_exists_remote,
     changed_files,
-    cherry_pick_refs_in_commits,
-    commit_already_applied,
-    commit_message,
     delete_remote_branch,
     diff_has_conflict_markers,
     fetch_refs,
@@ -28,6 +24,7 @@ from .gitutil import (
     has_tracked_changes,
     identity_args,
     is_ancestor,
+    is_ignored,
     pr_commits_for_cherrypick,
     push_branch,
     redact_secrets,
@@ -71,7 +68,7 @@ def _declared_paths(wt: str, result: dict) -> set[str]:
         full = os.path.join(wt, norm)
         if norm == "." or os.path.isdir(full):
             raise TaskError(f"resolved_files must list files, not directories: {rel}")
-        if os.path.isfile(full) or os.path.islink(full):
+        if (os.path.isfile(full) or os.path.islink(full)) and not is_ignored(wt, norm):
             declared.add(norm)
     return declared
 
@@ -91,7 +88,7 @@ def _stage_agent_changes(wt: str, result: dict) -> None:
         raise TaskError(
             "agent staged/committed new files not listed in resolved_files: " + ", ".join(undeclared[:20])
         )
-    untracked = split_z(git(wt, "ls-files", "--others", "-z").stdout)
+    untracked = split_z(git(wt, "ls-files", "--others", "--exclude-standard", "-z").stdout)
     if untracked:
         raise TaskError(
             "agent left untracked files not listed in resolved_files: " + ", ".join(untracked[:20])
@@ -276,7 +273,7 @@ def main() -> int:
                 llm["model"],
                 llm["base_url"],
                 llm["api_key"],
-                timeout=1200,
+                timeout=900,
             )
         except AgentError as exc:
             comment(f"Task failed while running the agent: {exc}" + (f"\nRun: {run_url_value}" if run_url_value else ""))
@@ -324,7 +321,10 @@ def main() -> int:
                 raise TaskError(f"target branch '{target}' does not exist")
             if not commits_to_pick:
                 raise TaskError("could not determine commits to cherry-pick for this PR")
-            if has_tracked_changes(wt) or git(wt, "ls-files", "--others", "-z").stdout.strip("\0"):
+            if (
+                has_tracked_changes(wt)
+                or git(wt, "ls-files", "--others", "--exclude-standard", "-z").stdout.strip("\0")
+            ):
                 raise TaskError("agent modified files during a cherry-pick request; expected orchestration only")
             branch = f"cherrypick-{number}-to-{target}"
             if branch_exists_remote(repo, token, branch):
@@ -343,6 +343,7 @@ def main() -> int:
                 claude_bin,
                 llm,
                 verify_command,
+                time.monotonic() + 2400,
             )
             if not ok:
                 raise TaskError(f"cherry-pick failed: {state}")
@@ -408,7 +409,7 @@ def main() -> int:
         if hits:
             raise TaskError("possible secret detected in generated changes; refusing to push")
         if verify_command and not already_verified:
-            ok, output = run_verify_command(wt, verify_command, timeout=600)
+            ok, output = run_verify_command(wt, verify_command, timeout=300)
             if not ok:
                 raise TaskError(f"verification command failed:\n{tail(output, 1500)}")
 

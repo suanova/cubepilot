@@ -103,9 +103,9 @@ class ParseCommentTests(unittest.TestCase):
         self.assertIsNone(parse_comment("hello world"))
         self.assertIsNone(parse_comment(""))
 
-    def test_malformed_prefix(self):
-        with self.assertRaises(CommandError):
-            parse_comment("/cherrypickx release-2.0")
+    def test_malformed_prefix_is_not_a_command(self):
+        self.assertIsNone(parse_comment("/cherrypickx release-2.0"))
+        self.assertIsNone(parse_comment("@suanova-bot-ci retry"))
 
 
 if __name__ == "__main__":

@@ -109,10 +109,4 @@ def parse_comment(body: str) -> Command | None:
             instruction = _parse_instruction(after, mention)
             return Command(kind="task", trigger="mention", instruction=instruction)
 
-    # A malformed command that still matched the workflow trigger prefix.
-    if command_line.startswith(CHERRYPICK_COMMANDS) or first_line.startswith(MENTIONS):
-        raise CommandError(
-            "expected '/cherrypick <target-branch>...', '/cherry-pick <target-branch>...', "
-            "or '@suanova-bot <instruction>'"
-        )
     return None

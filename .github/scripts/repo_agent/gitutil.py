@@ -49,12 +49,13 @@ def git(
     check: bool = True,
     binary: bool = False,
     input_text: str | None = None,
+    input_bytes: bytes | None = None,
 ) -> subprocess.CompletedProcess:
     proc = subprocess.run(
         ["git", *args],
         cwd=cwd,
         env=_clean_env(env),
-        input=input_text,
+        input=input_bytes if input_bytes is not None else input_text,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=not binary,
@@ -124,7 +125,11 @@ def branch_exists_remote(repo: str, token: str, branch: str) -> bool:
         env=auth_env(token, repo),
         check=False,
     )
-    return proc.returncode == 0
+    if proc.returncode == 0:
+        return True
+    if proc.returncode == 2:
+        return False
+    raise GitError(f"git ls-remote failed for {branch}: {proc.stderr.strip()}")
 
 
 def fetch_refs(workspace: str, repo: str, token: str, pr_number: int | None = None) -> None:
@@ -140,15 +145,7 @@ def fetch_refs(workspace: str, repo: str, token: str, pr_number: int | None = No
     )
     if proc.returncode != 0:
         raise GitError(f"could not fetch branches: {proc.stderr.strip()}")
-    if pr_number:
-        git(
-            workspace,
-            "fetch",
-            url,
-            f"+refs/pull/{pr_number}/head:refs/repo-agent/pr/{pr_number}/head",
-            env=env,
-            check=False,
-        )
+
 
 
 def resolve_ref(workspace: str, ref: str) -> bool:
@@ -218,11 +215,11 @@ def _files_have_marker(wt: str, files: list[str], marker: re.Pattern) -> bool:
 
 
 def has_conflict_stages(wt: str, path: str) -> bool:
-    proc = git(wt, "ls-files", "-u", "-z", "--", path)
+    proc = git(wt, "--literal-pathspecs", "ls-files", "-u", "-z", "--", path)
     stages = set()
     for entry in split_z(proc.stdout):
-        meta, sep, _ = entry.partition("\t")
-        if not sep:
+        meta, sep, entry_path = entry.partition("\t")
+        if not sep or entry_path != path:
             continue
         parts = meta.split()
         if len(parts) >= 3:
@@ -359,7 +356,7 @@ def commit_already_applied(wt: str, base_ref: str, sha: str) -> bool:
             return True
     # A combined/edited version of the change may not match patch-id; test whether
     # the incoming diff can be reverse-applied to the current worktree.
-    patch = git(wt, "diff", "--binary", f"{sha}^", sha, check=False)
+    patch = git(wt, "diff", "--binary", f"{sha}^", sha, check=False, binary=True)
     if patch.returncode == 0 and patch.stdout.strip():
         applied = git(
             wt,
@@ -368,8 +365,9 @@ def commit_already_applied(wt: str, base_ref: str, sha: str) -> bool:
             "--check",
             "--whitespace=nowarn",
             "-",
-            input_text=patch.stdout,
+            input_bytes=patch.stdout,
             check=False,
+            binary=True,
         )
         if applied.returncode == 0:
             return True
@@ -387,6 +385,11 @@ def delete_remote_branch(wt: str, repo: str, token: str, branch: str) -> None:
         env=auth_env(token, repo),
         check=False,
     )
+
+
+def is_ignored(wt: str, path: str) -> bool:
+    proc = git(wt, "check-ignore", "-q", "--", path, check=False)
+    return proc.returncode == 0
 
 
 def changed_files(wt: str, base_ref: str) -> list[str]:

@@ -68,14 +68,14 @@ Conflicting files in the current working tree:
 METADATA_{meta_token}>>>
 {feedback_block}
 Your job:
-1. Inspect the conflicts and related code/history in the current working tree.
+1. Inspect the conflicts and related code in the current working tree.
 2. Resolve every conflict so the incoming change is applied correctly on the target branch while
    preserving unrelated target-branch behavior.
 3. Remove all conflict markers. Do not leave partial or placeholder code.
 4. You have file read/edit/search tools only (no shell, git, or network commands). The orchestrator
    stages, commits, and runs verification for the resolution.
-5. List every file you created or modified (repo-relative paths) in resolved_files, and remove
-   temporary/scratch files before finishing.
+5. List every file you created or modified (repo-relative paths) in resolved_files. Do not create
+   temporary or scratch files.
 
 {SAFETY_RULES}
 {RESULT_RULES}"""
@@ -123,8 +123,8 @@ How to act:
   and follow repository conventions that do not conflict with the safety rules below.
 - You have file read/edit/search tools only (no shell, build, git, or network commands); the
   orchestrator commits, validates, runs verification, and performs pushes/PRs.
-- You are in a detached worktree based on origin/{base_branch}. PR changes are included above as
-  truncated patches; you cannot run git commands.
+- You are in a detached worktree based on origin/{base_branch}. Source context above may include
+  truncated PR patches; you cannot run git commands.
 - For a question or explanation request: investigate and return status="answered" with the reply in answer.
   Do not change files.
 - For a general code request (for example "finish the follow-up described in the PR description"):
@@ -134,7 +134,7 @@ How to act:
 - For a cherry-pick request ("cherry-pick this PR to branch X"):
   * Only valid for a merged PR whose base is main; otherwise return status="failed" explaining why.
   * Set action="cherrypick" and target_branch to the requested branch name; do not modify files. The
-    orchestrator performs the cherry-pick and will request conflict resolution separately if needed.
+    orchestrator performs the cherry-pick and resolves conflicts automatically if needed.
   * If the target already contains the change, return status="answered" with a short explanation.
 - If something is ambiguous or missing, use needs_clarification instead of guessing.
 - The orchestrator runs any configured verification command after you finish.

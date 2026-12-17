@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+import time
 
 from .agent import AgentError, run_agent
 from .github_api import GitHub, GitHubError
@@ -27,6 +28,7 @@ from .gitutil import (
     identity_args,
     in_progress_operation,
     is_ancestor,
+    is_ignored,
     pr_commits_for_cherrypick,
     push_branch,
     redact_secrets,
@@ -181,7 +183,7 @@ def _attempt(
                     llm["model"],
                     llm["base_url"],
                     llm["api_key"],
-                    timeout=600,
+                    timeout=480,
                 )
             except AgentError as exc:
                 return False, f"agent failed: {exc}", "", "", []
@@ -211,7 +213,7 @@ def _attempt(
                 full = os.path.join(wt, norm)
                 if os.path.isdir(full) or norm == ".":
                     return False, f"resolved_files must list files, not directories: {rel}", "", "", []
-                if os.path.isfile(full) or os.path.islink(full):
+                if (os.path.isfile(full) or os.path.islink(full)) and not is_ignored(wt, norm):
                     declared.add(norm)
             staged_new = split_z(
                 git(
@@ -232,7 +234,7 @@ def _attempt(
             for norm in sorted(declared):
                 git(wt, "add", "--", norm)
                 resolved_files.add(norm)
-            untracked = split_z(git(wt, "ls-files", "--others", "-z").stdout)
+            untracked = split_z(git(wt, "ls-files", "--others", "--exclude-standard", "-z").stdout)
             if untracked:
                 return (
                     False,
@@ -286,7 +288,7 @@ def _attempt(
         if scan_secrets(diff_text, allowed):
             return False, "possible secret detected in generated changes; refusing to push", "", "", []
         if verify_command:
-            ok, output = run_verify_command(wt, verify_command, timeout=600)
+            ok, output = run_verify_command(wt, verify_command, timeout=300)
             if not ok:
                 return False, f"verification command failed:\n{tail(output, 1500)}", "", "", []
         summary = "; ".join(filter(None, summaries)) or "cherry-pick applied cleanly"
@@ -310,10 +312,13 @@ def _try_attempt(
     claude_bin: str,
     llm: dict[str, str],
     verify_command: str,
+    deadline: float | None = None,
 ) -> tuple[bool, str, str, str, list[str]]:
     feedback = ""
     last: tuple[bool, str, str, str, list[str]] = (False, "unknown failure", "", "", [])
     for attempt in range(1, 3):
+        if deadline is not None and time.monotonic() >= deadline:
+            return last
         last = _attempt(
             workspace, repo, target, shas, pr_number, pr_title, claude_bin, llm, verify_command, feedback
         )
@@ -324,7 +329,6 @@ def _try_attempt(
             "agent ",
             "verification command failed",
             "conflict markers remain",
-            "conflict separators remain",
             "conflict resolution for ",
             "resolved_files must list files",
             "unmerged index entries remain",
@@ -380,11 +384,51 @@ def main() -> int:
             pass
         return 1
 
+    deadline = time.monotonic() + 2700
     for target in targets:
+        branch = f"cherrypick-{pr_number}-to-{target}"
+        if time.monotonic() >= deadline:
+            try:
+                api.post_comment(
+                    pr_number,
+                    f"Cherry-pick to `{target}` skipped: time budget exceeded before finishing."
+                    + (f"\nRun: {run_url_value}" if run_url_value else ""),
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            continue
+        try:
+            if branch_exists_remote(repo, token, branch):
+                existing = api.find_pulls_for_branch(branch)
+                link = pr_link(repo, existing[0]["number"]) if existing else f"`{branch}`"
+                api.post_comment(
+                    pr_number,
+                    f"Cherry-pick to `{target}` already has branch `{branch}`; see {link}.",
+                )
+                continue
+        except Exception as exc:  # noqa: BLE001
+            try:
+                api.post_comment(
+                    pr_number,
+                    redact_secrets(f"Cherry-pick to `{target}` could not check existing branch: {exc}")
+                    + (f"\nRun: {run_url_value}" if run_url_value else ""),
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            continue
         print(f"resolving cherry-pick to {target} (commits: {' '.join(shas)})")
         try:
             ok, state, wt, summary, resolved_list = _try_attempt(
-                workspace, repo, target, shas, pr_number, pr_title, claude_bin, llm, verify_command
+                workspace,
+                repo,
+                target,
+                shas,
+                pr_number,
+                pr_title,
+                claude_bin,
+                llm,
+                verify_command,
+                deadline,
             )
         except Exception as exc:  # noqa: BLE001
             ok, state, wt, summary, resolved_list = False, f"unexpected error: {exc}", "", "", []
