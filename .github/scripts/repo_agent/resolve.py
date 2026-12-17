@@ -137,9 +137,9 @@ def _incoming_dropped(wt: str, path: str, sha: str) -> bool:
             continue
         if current is None:
             continue
-        if line.startswith("+") and not line.startswith("+++"):
+        if line.startswith("+"):
             current.append(("+", line[1:]))
-        elif line.startswith("-") and not line.startswith("---"):
+        elif line.startswith("-"):
             current.append(("-", line[1:]))
     for hunk in hunks:
         added = [line for op, line in hunk if op == "+"]
@@ -427,7 +427,7 @@ def _try_attempt(
     token: str = "",
 ) -> tuple[bool, str, str, str, list[str]]:
     feedback = ""
-    last: tuple[bool, str, str, str, list[str]] = (False, "unknown failure", "", "", [])
+    last: tuple[bool, str, str, str, list[str]] = (False, "time budget exceeded", "", "", [])
     for attempt in range(1, 3):
         if deadline is not None and time.monotonic() >= deadline:
             return last

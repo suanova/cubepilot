@@ -22,31 +22,29 @@ HIGH_CONFIDENCE_PATTERNS = [
     re.compile(r"\bsk-[A-Za-z0-9_\-]{20,}\b"),
 ]
 _KEY_PREFIX = r"""(?i:["']?(?:""" + _KEY_NAMES + r""")["']?)[ \t]*[:=][ \t]*"""
+_VALUE_TOKEN = r"[A-Za-z0-9_\-+/=.~%]"
 GENERIC_SECRET_PATTERNS = [
-    re.compile(_KEY_PREFIX + r"""["'][^"'\n]{24,}["']"""),
-    re.compile(_KEY_PREFIX + r"""[A-Za-z0-9_\-]{24,}[ \t]*(?:[,;]?[ \t]*(?:#.*)?$)"""),
+    re.compile(_KEY_PREFIX + r'"(?:[^"\\\n]|\\.){24,}"'),
+    re.compile(_KEY_PREFIX + r"'(?:[^'\\\n]|\\.){24,}'"),
+    re.compile(_KEY_PREFIX + _VALUE_TOKEN + r"{24,}[ \t]*(?:[,;]?[ \t]*(?:#.*)?$)"),
 ]
 SECRET_PATTERNS = HIGH_CONFIDENCE_PATTERNS + GENERIC_SECRET_PATTERNS
 SECRET_MULTILINE_PATTERNS = [
     re.compile(
-        r"""(?i:["']?(?:""" + _KEY_NAMES + r""")["']?)[ \t]*:[ \t]*\n[ \t]*"""
-        r"""["']?[^\s"']{24,}["']?[ \t]*(?:[,;]?[ \t]*(?:#.*)?)?$""",
+        r"""(?i:["']?(?:""" + _KEY_NAMES + r""")["']?)[ \t]*:[ \t]*(?:[|>])?[ \t]*\n"""
+        r"""[ \t]*(?:["'][^"'\n]{24,}["']|"""
+        + _VALUE_TOKEN
+        + r"""{24,}[ \t]*(?:[,;]?[ \t]*(?:#.*)?)?$)""",
         re.MULTILINE,
     ),
 ]
-REDACT_QUOTED_PATTERNS = [
-    re.compile(
-        r"""(?i:["']?(?:""" + _KEY_NAMES + r""")["']?[ \t]*[:=][ \t]*)["']([^"'\n]{24,})["']""",
-        re.MULTILINE,
-    ),
-    re.compile(
-        r"""(?i:["']?(?:""" + _KEY_NAMES + r""")["']?[ \t]*:[ \t]*\n[ \t]*)["']?([^\s"']{24,})["']?""",
-        re.MULTILINE,
-    ),
-]
-REDACT_UNQUOTED_PATTERNS = [
-    re.compile(r"""(?i:["']?(?:""" + _KEY_NAMES + r""")["']?[ \t]*[:=][ \t]*)([A-Za-z0-9_\-]{24,})""", re.MULTILINE),
-]
+_PEM_BLOCK_RE = re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
+    re.DOTALL,
+)
+_KEY_ASSIGN_RE = re.compile(
+    r"""(?i:["']?(?:""" + _KEY_NAMES + r""")["']?)[ \t]*[:=][ \t]*"""
+)
 
 
 class GitError(RuntimeError):
@@ -429,20 +427,82 @@ def add_assisted_by_to_range(wt: str, base_ref: str) -> None:
 
 
 def redact_secrets(text: str) -> str:
-    redacted = text
+    redacted = _PEM_BLOCK_RE.sub("[REDACTED]", text)
     for pattern in HIGH_CONFIDENCE_PATTERNS:
         redacted = pattern.sub("[REDACTED]", redacted)
-    for pattern in REDACT_QUOTED_PATTERNS + REDACT_UNQUOTED_PATTERNS:
-        def repl(match: re.Match) -> str:
-            base = match.group(0)
-            for idx in range(1, (match.lastindex or 0) + 1):
-                start, end = match.span(idx)
-                if start != -1:
-                    return base[: start - match.start()] + "[REDACTED]" + base[end - match.start() :]
-            return "[REDACTED]"
-
-        redacted = pattern.sub(repl, redacted)
-    return redacted
+    lines = redacted.splitlines(keepends=True)
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        match = _KEY_ASSIGN_RE.search(line)
+        if not match:
+            out.append(line)
+            i += 1
+            continue
+        prefix_end = match.end()
+        rest = line[prefix_end:]
+        stripped = rest.lstrip()
+        lead = len(rest) - len(stripped)
+        newline = line[len(line.rstrip("\r\n")) :]
+        key_indent = len(line) - len(line.lstrip(" \t"))
+        # YAML block scalar or empty value with indented continuation lines.
+        if stripped.rstrip("\r\n").strip() in ("", "|", ">", "|-", ">-", "|+", ">+"):
+            j = i + 1
+            redacted_any = False
+            while j < len(lines):
+                nxt = lines[j]
+                nxt_indent = len(nxt) - len(nxt.lstrip(" \t"))
+                if nxt.strip() == "":
+                    j += 1
+                    continue
+                if nxt_indent <= key_indent:
+                    break
+                if not redacted_any:
+                    lines[j] = nxt[:nxt_indent] + "[REDACTED]" + nxt[len(nxt.rstrip("\r\n")) :]
+                    redacted_any = True
+                else:
+                    lines[j] = ""
+                j += 1
+            if redacted_any:
+                out.append(line)
+                i = j
+                continue
+        if stripped[:1] in ('"', "'"):
+            quote = stripped[0]
+            idx = 1
+            escaped = False
+            closing = None
+            while idx < len(stripped):
+                ch = stripped[idx]
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == quote:
+                    closing = idx
+                    break
+                idx += 1
+            if closing is not None and closing - 1 >= 24:
+                after = stripped[closing + 1 :]
+                out.append(line[:prefix_end] + rest[:lead] + quote + "[REDACTED]" + quote + after)
+                i += 1
+                continue
+        token = re.match(_VALUE_TOKEN + r"{24,}", stripped)
+        if token:
+            value = token.group(0)
+            trailing = stripped[len(value) :]
+            has_lower = any(c.islower() for c in value)
+            has_upper = any(c.isupper() for c in value)
+            has_punct = any(c in "+/=." for c in value)
+            looks_identifier = has_lower and has_upper and not has_punct
+            if not trailing.lstrip().startswith("(") and not looks_identifier:
+                out.append(line[:prefix_end] + rest[:lead] + "[REDACTED]" + trailing)
+                i += 1
+                continue
+        out.append(line)
+        i += 1
+    return "".join(out)
 
 
 def commit_already_applied(wt: str, base_ref: str, sha: str) -> bool:
