@@ -119,6 +119,7 @@ func TestBootstrapMigratesOnlyPublicGatewayEndpoint(t *testing.T) {
 	}
 	for _, step := range []struct{ bundle, target, want string }{
 		{"", "", legacy},
+		{"", internalGatewayURL, legacy}, // HTTPS configured without a CA mount
 		{"trust", internalGatewayURL, internalGatewayURL},
 		{"trust", current, internalGatewayURL}, // stale HTTP value while CA is enabled
 		{"", "", internalGatewayURL},           // missing config never triggers downgrade
@@ -143,15 +144,18 @@ func TestBootstrapMigratesOnlyPublicGatewayEndpoint(t *testing.T) {
 
 func TestIsGatewayHTTP(t *testing.T) {
 	for endpoint, want := range map[string]bool{
-		"http://public.envoy-gateway-system.svc:443/v1":            true,
-		"http://public.envoy-gateway-system.svc.cluster.local/v1/": true,
-		"http://cubestack-ai-private.envoy-gateway-system.svc/v1":  false,
-		"https://public.envoy-gateway-system.svc/v1":               false,
-		"http://public.envoy-gateway-system.svc.example.org/v1":    false,
-		"http://public.envoy-gateway-system.svc@external.org/v1":   false,
-		"http://public.envoy-gateway-system.svc/custom/v1":         false,
-		"http://public.other.svc/v1":                               false,
-		"http://public.envoy-gateway-system.svc/v1?custom=1":       false,
+		"http://public.envoy-gateway-system.svc:443/v1":                 true,
+		"http://public.envoy-gateway-system.svc.cluster.local/v1/":      true,
+		"http://Public.Envoy-Gateway-System.SVC.Cluster.Local/v1":       true,
+		"http://cubestack-ai-private.envoy-gateway-system.svc/v1":       false,
+		"http://CubeStack-AI-Private.Envoy-Gateway-System.SVC/v1":       false,
+		"http://CubeStack-Gateway-Internal.envoy-gateway-system.svc/v1": false,
+		"https://public.envoy-gateway-system.svc/v1":                    false,
+		"http://public.envoy-gateway-system.svc.example.org/v1":         false,
+		"http://public.envoy-gateway-system.svc@external.org/v1":        false,
+		"http://public.envoy-gateway-system.svc/custom/v1":              false,
+		"http://public.other.svc/v1":                                    false,
+		"http://public.envoy-gateway-system.svc/v1?custom=1":            false,
 		"http://%": false,
 	} {
 		if got := isGatewayHTTP(endpoint); got != want {

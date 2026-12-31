@@ -930,6 +930,7 @@ func TestGatewayReloadsProjectedCA(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := s.cmd
+	s.devicePaired = true
 	project(first)
 	if err := s.ensureGateway(t.Context()); err != nil || s.cmd != before {
 		t.Fatalf("same CA should keep the child: %v", err)
@@ -938,6 +939,9 @@ func TestGatewayReloadsProjectedCA(t *testing.T) {
 	if err := s.ensureGateway(t.Context()); err == nil || s.cmd != before {
 		t.Fatal("invalid CA must be reported without stopping the running gateway")
 	}
+	if !s.devicePaired {
+		t.Fatal("keeping the same child should preserve its pairing check")
+	}
 	project(bundle())
 	if err := s.ensureGateway(t.Context()); err != nil {
 		t.Fatal(err)
@@ -945,6 +949,9 @@ func TestGatewayReloadsProjectedCA(t *testing.T) {
 	after := s.cmd
 	if after == nil || after == before || before.ProcessState == nil {
 		t.Fatal("CA rotation did not reap and replace the child")
+	}
+	if s.devicePaired {
+		t.Fatal("the replacement child must recheck device pairing")
 	}
 	if err := s.ensureGateway(t.Context()); err != nil || s.cmd != after {
 		t.Fatalf("unexpected second restart: %v", err)

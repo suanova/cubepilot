@@ -879,6 +879,7 @@ func (s *Supervisor) ensureGateway(ctx context.Context) error {
 	if err := s.startGateway(ctx); err != nil {
 		return err
 	}
+	s.devicePaired = false // Recheck persisted pairing against the new gateway.
 	s.caDigest = digest
 	return nil
 }

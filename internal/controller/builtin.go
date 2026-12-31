@@ -237,7 +237,7 @@ func isGatewayHTTP(endpoint string) bool {
 		strings.TrimSuffix(u.EscapedPath(), "/") != "/v1" {
 		return false
 	}
-	host := strings.TrimSuffix(u.Hostname(), ".cluster.local")
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".cluster.local")
 	svc, ok := strings.CutSuffix(host, ".envoy-gateway-system.svc")
 	return ok && len(validation.IsDNS1123Label(svc)) == 0 &&
 		svc != "cubestack-ai-private" && svc != "cubestack-gateway-internal"
@@ -260,9 +260,9 @@ func (r *BuiltinBootstrapReconciler) reconcilePlatformGateway(ctx context.Contex
 		if provider.Name != "cubestack" {
 			continue
 		}
-		// Reverse only the exact internal URL on an explicit TLS disable.
-		// A trust failure or an absent URL never causes a downgrade.
-		enable := target == internalGatewayURL && isGatewayHTTP(provider.Endpoint)
+		// Migrate only when agents mount the platform CA. Reverse only the
+		// exact internal URL on an explicit TLS disable.
+		enable := r.Cfg.PlatformCAConfigMap != "" && target == internalGatewayURL && isGatewayHTTP(provider.Endpoint)
 		disable := r.Cfg.PlatformCAConfigMap == "" && provider.Endpoint == internalGatewayURL && isGatewayHTTP(target)
 		if !enable && !disable {
 			return nil
