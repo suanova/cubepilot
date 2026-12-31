@@ -922,11 +922,17 @@ func (s *Supervisor) stopGateway() {
 	// already exited; Run clears cmd when it consumes the exit notification.
 	_ = s.cmd.Process.Signal(syscall.SIGTERM)
 	if s.waitCh != nil {
+		var err error
 		select {
-		case <-s.waitCh: // the Wait goroutine reaps the child
+		case err = <-s.waitCh:
 		case <-time.After(30 * time.Second):
 			_ = s.cmd.Process.Kill()
-			<-s.waitCh
+			err = <-s.waitCh
+		}
+		// A signal exit is expected when stopping a healthy child.
+		var exit *exec.ExitError
+		if err != nil && (!errors.As(err, &exit) || exit.ExitCode() != -1) {
+			log.Printf("supervisor: gateway shutdown: %v", err)
 		}
 	}
 	s.cmd = nil
