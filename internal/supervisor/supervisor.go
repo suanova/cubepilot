@@ -1,8 +1,8 @@
 // Package supervisor implements the agent-pod-side runtime supervisor: it
 // pulls the resolved agent config from the platform internal API, renders
 // domain skills into the OpenClaw workspace as skills, and manages the
-// OpenClaw gateway process (the gateway reloads its own config; the supervisor only
-// respawns a crashed child -- the pod is never deleted, so sessions/PVC/IP survive).
+// OpenClaw gateway process. The gateway reloads its own config. The supervisor
+// respawns the child after a crash or platform CA rotation, preserving the Pod.
 // It is the "agent supervisor" of the final architecture: CRDs declare -> operator
 // resolves -> supervisor renders -> OpenClaw executes.
 //
@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -75,6 +76,8 @@ type Config struct {
 	// from the credential Secrets) for the gateway's file secret provider.
 	// Empty disables the credential sync.
 	CredentialsPath string
+	// ExtraCACertsPath names the projected CA bundle Node reads at startup.
+	ExtraCACertsPath string
 	// LogLevel is the verbosity handed to client-go through klog. 0 emits V(0)
 	// and every error; level 8 is client-go's request/response body dump,
 	// which prints whole objects -- Secret bodies included.
@@ -84,14 +87,15 @@ type Config struct {
 // LoadFromEnv builds a Config from the environment with sane defaults.
 func LoadFromEnv() Config {
 	return Config{
-		APIURL:          os.Getenv(k8s.APIURLEnv),
-		User:            os.Getenv("CUBEPILOT_AGENT_USER"),
-		Workspace:       getenv("CUBEPILOT_WORKSPACE", "/home/node/.openclaw/workspace"),
-		GatewayCmd:      []string{"node", "dist/index.js", "gateway", "--bind", "lan", "--port", "18789"},
-		PollInterval:    10 * time.Second,
-		ConfigPath:      getenv("OPENCLAW_CONFIG_PATH", "/home/node/.openclaw/openclaw.json"),
-		CredentialsPath: getenv("CUBEPILOT_CREDENTIALS_PATH", k8s.CredentialsPath),
-		LogLevel:        getInt("CUBEPILOT_LOG_LEVEL", 0),
+		APIURL:           os.Getenv(k8s.APIURLEnv),
+		User:             os.Getenv("CUBEPILOT_AGENT_USER"),
+		Workspace:        getenv("CUBEPILOT_WORKSPACE", "/home/node/.openclaw/workspace"),
+		GatewayCmd:       []string{"node", "dist/index.js", "gateway", "--bind", "lan", "--port", "18789"},
+		PollInterval:     10 * time.Second,
+		ConfigPath:       getenv("OPENCLAW_CONFIG_PATH", "/home/node/.openclaw/openclaw.json"),
+		CredentialsPath:  getenv("CUBEPILOT_CREDENTIALS_PATH", k8s.CredentialsPath),
+		ExtraCACertsPath: os.Getenv(k8s.NodeExtraCACertsEnv),
+		LogLevel:         getInt("CUBEPILOT_LOG_LEVEL", 0),
 	}
 }
 
@@ -180,9 +184,10 @@ type Supervisor struct {
 	// name. Touched by the poll goroutine (syncSkills runs under s.mu) and tests.
 	expectations map[string]skillExpectation
 
-	cmdMu  sync.Mutex
-	cmd    *exec.Cmd
-	waitCh chan error // receives the gateway child's Wait result when it exits
+	cmdMu    sync.Mutex
+	cmd      *exec.Cmd
+	waitCh   chan error        // receives the gateway child's Wait result when it exits
+	caDigest [sha256.Size]byte // bundle present at the last successful start
 
 	// lastCfg is the most recently fetched resolved config (for the credential
 	// sync). Only touched by Run.
@@ -231,8 +236,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	// The gateway refuses to boot without a valid openclaw.json
 	// (gateway.mode=local), so wait for the resolved config and the rendered
 	// gateway config to apply before starting it. Booting earlier would leave
-	// the gateway permanently unready: the gateway reloads config itself and
-	// the supervisor never restarts it, so there is no second chance.
+	// the gateway permanently unready.
 	if err := s.waitForInitialConfig(ctx); err != nil {
 		return err
 	}
@@ -241,7 +245,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	if err := s.syncCredentials(ctx, s.lastCfg); err != nil {
 		log.Printf("supervisor: credential sync at boot: %v", err)
 	}
-	if err := s.startGateway(ctx); err != nil {
+	if err := s.ensureGateway(ctx); err != nil {
 		return fmt.Errorf("start gateway: %w", err)
 	}
 
@@ -261,13 +265,8 @@ func (s *Supervisor) Run(ctx context.Context) error {
 				s.cmd = nil // drop the dead child so a failed start retries next tick
 			default:
 			}
-			// s.cmd is nil right after a crash (or a failed respawn): retry each
-			// tick so a transient start failure doesn't wedge the gateway dead
-			// forever.
-			if s.cmd == nil {
-				if err := s.startGateway(ctx); err != nil {
-					log.Printf("supervisor: respawn: %v", err)
-				}
+			if err := s.ensureGateway(ctx); err != nil {
+				log.Printf("supervisor: ensure gateway: %v (retrying next poll)", err)
 			}
 			changed, err := s.poll(ctx)
 			if err != nil {
@@ -854,6 +853,36 @@ func (s *Supervisor) syncSkill(ctx context.Context, rs resolver.ResolvedSkill, s
 	return nil
 }
 
+// ensureGateway runs at boot and on each poll. Node reads NODE_EXTRA_CA_CERTS
+// once per process, so a new bundle needs a fresh child. Reopen the projected
+// file each time to follow kubelet's symlink swaps. Keep a healthy child on
+// transient read errors or an empty/malformed replacement.
+func (s *Supervisor) ensureGateway(ctx context.Context) error {
+	var digest [sha256.Size]byte
+	if path := s.cfg.ExtraCACertsPath; path != "" {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return fmt.Errorf("read platform CA: %w", err)
+		}
+		digest = sha256.Sum256(data)
+		if digest != s.caDigest && !x509.NewCertPool().AppendCertsFromPEM(data) {
+			return errors.New("platform CA bundle contains no valid certificates")
+		}
+	}
+	if s.cmd != nil {
+		if digest == s.caDigest {
+			return nil
+		}
+		log.Print("supervisor: platform CA changed, restarting gateway")
+		s.stopGateway()
+	}
+	if err := s.startGateway(ctx); err != nil {
+		return err
+	}
+	s.caDigest = digest
+	return nil
+}
+
 // startGateway launches the OpenClaw gateway as a child process.
 func (s *Supervisor) startGateway(ctx context.Context) error {
 	s.cmdMu.Lock()
@@ -873,9 +902,10 @@ func (s *Supervisor) startGateway(ctx context.Context) error {
 	}
 	s.cmd = cmd
 	// Reap the child and signal its exit so Run can respawn it on crash.
-	s.waitCh = make(chan error, 1)
+	waitCh := make(chan error, 1)
+	s.waitCh = waitCh
 	go func() {
-		s.waitCh <- cmd.Wait()
+		waitCh <- cmd.Wait()
 	}()
 	log.Printf("supervisor: gateway started (pid %d)", cmd.Process.Pid)
 	return nil
@@ -888,12 +918,8 @@ func (s *Supervisor) stopGateway() {
 	if s.cmd == nil || s.cmd.Process == nil {
 		return
 	}
-	// The child may already have exited and been reaped (crash) with the exit
-	// signalled on waitCh; don't block forever on the drained channel.
-	if s.cmd.ProcessState != nil {
-		s.cmd = nil
-		return
-	}
+	// Wait owns ProcessState. Its channel is buffered even if the child
+	// already exited; Run clears cmd when it consumes the exit notification.
 	_ = s.cmd.Process.Signal(syscall.SIGTERM)
 	if s.waitCh != nil {
 		select {

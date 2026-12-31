@@ -23,6 +23,14 @@ spec:
           imagePullPolicy: {{ .Values.imagePullPolicy }}
           env:
             {{- include "cubepilot.agentEnv" . | nindent 12 }}
+            {{- if .Values.platformCA.enabled }}
+            - name: CUBEPILOT_PLATFORM_CA_CONFIG_MAP
+              value: {{ required "platformCA.configMapName is required when platformCA.enabled is true" .Values.platformCA.configMapName | quote }}
+            {{- end }}
+            {{- with .Values.agents.platformGatewayUrl }}
+            - name: CUBEPILOT_PLATFORM_GATEWAY_URL
+              value: {{ . | quote }}
+            {{- end }}
             - name: CUBEPILOT_LLM_ENDPOINT
               value: {{ .Values.agents.llmEndpoint | quote }}
             - name: CUBEPILOT_LLM_MODEL

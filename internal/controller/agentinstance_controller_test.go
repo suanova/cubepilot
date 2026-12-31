@@ -1023,6 +1023,45 @@ func TestSecurityFingerprintKubeconfigRevision(t *testing.T) {
 	}
 }
 
+func TestAgentCAChangesRecreateOnlyForTheMount(t *testing.T) {
+	ca := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "platform-trust", Namespace: testNamespace},
+		Data:       map[string]string{"ca.crt": "old"},
+	}
+	r, cl := newTestReconciler(t, testTemplate(), testInstance(), ca)
+	provisionInstance(r, t)
+	key := client.ObjectKey{Namespace: testNamespace, Name: testPodName}
+	check := func(configMap string) {
+		t.Helper()
+		var pod corev1.Pod
+		if err := cl.Get(t.Context(), key, &pod); err != nil {
+			t.Fatal(err)
+		}
+		if got := securityFingerprint(&pod).PlatformCAConfigMap; got != configMap {
+			t.Fatalf("CA ConfigMap = %q, want %q", got, configMap)
+		}
+	}
+	changeMount := func(configMap string) {
+		t.Helper()
+		r.Cfg.PlatformCAConfigMap = configMap
+		reconcileInstance(r, t)
+		if err := cl.Get(t.Context(), key, &corev1.Pod{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("old Pod retained after mount change: %v", err)
+		}
+		reconcileInstance(r, t)
+		check(configMap)
+	}
+	check("")
+	changeMount(ca.Name)
+	ca.Data["ca.crt"] = "new"
+	if err := cl.Update(t.Context(), ca); err != nil {
+		t.Fatal(err)
+	}
+	reconcileInstance(r, t)
+	check(ca.Name) // Same mount, so no Pod deletion on rotation.
+	changeMount("")
+}
+
 // TestAgentInstanceDataVolumeSizeReachesPVC verifies a configured
 // dataVolume.size is applied to the data PVC (the default is 1Gi).
 func TestAgentInstanceDataVolumeSizeReachesPVC(t *testing.T) {

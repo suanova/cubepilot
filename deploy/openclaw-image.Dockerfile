@@ -37,9 +37,8 @@ RUN apt-get update \
 
 # The agent-pod supervisor (pid 1): pulls the resolved agent config (internal
 # API), renders skills into the PVC workspace, and runs the OpenClaw gateway
-# as a child process. The gateway owns its own reload (config reloader watches
-# openclaw.json), so the supervisor never restarts the gateway for a config
-# change.
+# as a child process. The gateway watches openclaw.json. The supervisor
+# restarts the child on a crash or a change to the projected CA bundle.
 COPY --from=supervisor-build /out/cubepilot-supervisor /usr/local/bin/cubepilot-supervisor
 
 # Workspace seed for the per-instance PVC: SOUL.md (the agent's tone file) only --
