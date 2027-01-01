@@ -2,9 +2,8 @@
 // (final architecture): it pulls the resolved agent config from the platform
 // internal API, renders domain skills into the OpenClaw workspace as
 // skills, and manages the OpenClaw gateway process. The gateway reloads its
-// own config, so the supervisor restarts it only when the child process
-// exits -- never a pod delete. It replaces the ConfigMap-based skill
-// channel and the API->gateway direct client.
+// own config. The supervisor restarts the child after a crash or a CA
+// bundle change, keeping the Pod and its workspace in place.
 package main
 
 import (

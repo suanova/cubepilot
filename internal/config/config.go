@@ -48,6 +48,12 @@ type Config struct {
 	AgentNodeSelector map[string]string
 	AgentTolerations  []corev1.Toleration
 
+	// PlatformCAConfigMap supplies the optional ca.crt trust bundle mounted
+	// into agent Pods. PlatformGatewayURL migrates the cubestack provider
+	// in the built-in template when the platform switches TLS on or off.
+	PlatformCAConfigMap string
+	PlatformGatewayURL  string
+
 	// GatewayToken is the bearer token used to authenticate against each agent
 	// gateway (mirrors gateway.auth.token in the injected openclaw.json).
 	GatewayToken string
@@ -125,6 +131,8 @@ func Load() Config {
 		AgentDataStorageClass: getenv("CUBEPILOT_AGENT_DATA_STORAGE_CLASS", ""),
 		AgentNodeSelector:     getStringMap("CUBEPILOT_AGENT_NODE_SELECTOR"),
 		AgentTolerations:      getTolerations("CUBEPILOT_AGENT_TOLERATIONS"),
+		PlatformCAConfigMap:   os.Getenv("CUBEPILOT_PLATFORM_CA_CONFIG_MAP"),
+		PlatformGatewayURL:    os.Getenv("CUBEPILOT_PLATFORM_GATEWAY_URL"),
 		GatewayToken:          os.Getenv("CUBEPILOT_GATEWAY_TOKEN"),
 		// Empty by default: no platform default model is seeded unless an
 		// endpoint + model are configured (the builtin template is then created

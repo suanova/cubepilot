@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -81,6 +82,85 @@ func TestBuiltinAgentShape(t *testing.T) {
 	}
 	if len(agent.Spec.Skills) == 0 {
 		t.Error("builtin agent should reference skills/skills")
+	}
+}
+
+func TestBootstrapMigratesOnlyPublicGatewayEndpoint(t *testing.T) {
+	const (
+		legacy  = "http://envoy-public-first.envoy-gateway-system.svc:80/v1"
+		current = "http://envoy-public-next.envoy-gateway-system.svc:80/v1"
+		private = "http://cubestack-ai-private.envoy-gateway-system.svc:80/v1"
+	)
+	ctx := t.Context()
+	scheme := testScheme(t)
+	tmpl := BuiltinAgentTemplate("https://example.org/v1", "other")
+	tmpl.Namespace = testNamespace
+	tmpl.Spec.Providers = append(tmpl.Spec.Providers,
+		v1alpha1.TemplateProviderSpec{Name: "cubestack-private", Endpoint: private, Models: []string{"more"}},
+		v1alpha1.TemplateProviderSpec{Name: "cubestack", Endpoint: legacy, Models: []string{"one", "two"},
+			CredentialRef: &corev1.LocalObjectReference{Name: "existing-credentials"}},
+		v1alpha1.TemplateProviderSpec{Name: "custom", Endpoint: legacy, Models: []string{"custom"}},
+	)
+	tmpl.Spec.DefaultModel = "cubestack/two"
+	other := tmpl.DeepCopy()
+	other.Name = "another-template"
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(tmpl, other).Build()
+	r := &BuiltinBootstrapReconciler{Client: cl, APIReader: cl, Scheme: scheme, Cfg: config.Config{Namespace: testNamespace}}
+	check := func(template *v1alpha1.AgentTemplate) string {
+		t.Helper()
+		var got v1alpha1.AgentTemplate
+		if err := cl.Get(ctx, client.ObjectKeyFromObject(template), &got); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got.Spec, template.Spec) {
+			t.Fatalf("%s: got %+v, want %+v", template.Name, got.Spec, template.Spec)
+		}
+		return got.ResourceVersion
+	}
+	for _, step := range []struct{ bundle, target, want string }{
+		{"", "", legacy},
+		{"", internalGatewayURL, legacy}, // HTTPS configured without a CA mount
+		{"trust", internalGatewayURL, internalGatewayURL},
+		{"trust", current, internalGatewayURL}, // stale HTTP value while CA is enabled
+		{"", "", internalGatewayURL},           // missing config never triggers downgrade
+		{"", current, current},                 // explicit TLS disable
+	} {
+		r.Cfg.PlatformCAConfigMap, r.Cfg.PlatformGatewayURL = step.bundle, step.target
+		tmpl.Spec.Providers[2].Endpoint = step.want
+		var version string
+		for range 2 {
+			if err := r.Ensure(ctx); err != nil {
+				t.Fatal(err)
+			}
+			got := check(tmpl)
+			if version != "" && got != version {
+				t.Fatalf("unchanged template rewritten: %s -> %s", version, got)
+			}
+			version = got
+			check(other)
+		}
+	}
+}
+
+func TestIsGatewayHTTP(t *testing.T) {
+	for endpoint, want := range map[string]bool{
+		"http://public.envoy-gateway-system.svc:443/v1":                 true,
+		"http://public.envoy-gateway-system.svc.cluster.local/v1/":      true,
+		"http://Public.Envoy-Gateway-System.SVC.Cluster.Local/v1":       true,
+		"http://cubestack-ai-private.envoy-gateway-system.svc/v1":       false,
+		"http://CubeStack-AI-Private.Envoy-Gateway-System.SVC/v1":       false,
+		"http://CubeStack-Gateway-Internal.envoy-gateway-system.svc/v1": false,
+		"https://public.envoy-gateway-system.svc/v1":                    false,
+		"http://public.envoy-gateway-system.svc.example.org/v1":         false,
+		"http://public.envoy-gateway-system.svc@external.org/v1":        false,
+		"http://public.envoy-gateway-system.svc/custom/v1":              false,
+		"http://public.other.svc/v1":                                    false,
+		"http://public.envoy-gateway-system.svc/v1?custom=1":            false,
+		"http://%": false,
+	} {
+		if got := isGatewayHTTP(endpoint); got != want {
+			t.Errorf("isGatewayHTTP(%q) = %t, want %t", endpoint, got, want)
+		}
 	}
 }
 

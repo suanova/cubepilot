@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/url"
 	"slices"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -15,6 +17,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -178,8 +181,8 @@ func (r *BuiltinBootstrapReconciler) ensureBuiltin(ctx context.Context) error {
 	// The platform default provider is included only when an endpoint AND model
 	// name are configured (CUBEPILOT_LLM_ENDPOINT / CUBEPILOT_LLM_MODEL); an
 	// empty pair ships the template provider-less and LLMs are added from the
-	// Portal (Agent Config -> LLM Config). "有就是有，没有就是没有": the provider
-	// list is fixed at template creation and never re-synced afterwards.
+	// Portal (Agent Config -> LLM Config). The Portal owns provider choices.
+	// Only the in-cluster cubestack endpoint follows platform TLS changes.
 	agent := BuiltinAgentTemplate(r.Cfg.LLMEndpoint, r.Cfg.LLMModel)
 	if r.Cfg.LLMEndpoint == "" || r.Cfg.LLMModel == "" {
 		agent.Spec.Providers = nil
@@ -220,7 +223,59 @@ func (r *BuiltinBootstrapReconciler) ensureBuiltin(ctx context.Context) error {
 	}
 	// 4. Revoke what no instance speaks for any more, so a removed user or a
 	// deleted last instance takes the identity with it.
-	return errors.Join(minted, r.prunePerUserIdentity(ctx, users))
+	return errors.Join(minted, r.prunePerUserIdentity(ctx, users), r.reconcilePlatformGateway(ctx))
+}
+
+const internalGatewayURL = "https://cubestack-gateway-internal.envoy-gateway-system.svc/v1"
+
+// isGatewayHTTP recognizes the old Portal-generated Service address. Check
+// the parsed hostname, so a public URL containing this suffix in its path or
+// credentials cannot turn into a managed endpoint.
+func isGatewayHTTP(endpoint string) bool {
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Scheme != "http" || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
+		strings.TrimSuffix(u.EscapedPath(), "/") != "/v1" {
+		return false
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".cluster.local")
+	svc, ok := strings.CutSuffix(host, ".envoy-gateway-system.svc")
+	return ok && len(validation.IsDNS1123Label(svc)) == 0 &&
+		svc != "cubestack-ai-private" && svc != "cubestack-gateway-internal"
+}
+
+// reconcilePlatformGateway updates existing templates without requiring a
+// Portal save. It never seeds a provider or changes an external endpoint.
+func (r *BuiltinBootstrapReconciler) reconcilePlatformGateway(ctx context.Context) error {
+	target := r.Cfg.PlatformGatewayURL
+	if target == "" {
+		return nil
+	}
+	var tmpl v1alpha1.AgentTemplate
+	key := client.ObjectKey{Namespace: r.Cfg.Namespace, Name: BuiltinAgentName}
+	if err := r.Get(ctx, key, &tmpl); err != nil {
+		// A newly created template may not have reached the cache yet.
+		return client.IgnoreNotFound(err)
+	}
+	for i, provider := range tmpl.Spec.Providers {
+		if provider.Name != "cubestack" {
+			continue
+		}
+		// Migrate only when agents mount the platform CA. Reverse only the
+		// exact internal URL on an explicit TLS disable.
+		enable := r.Cfg.PlatformCAConfigMap != "" && target == internalGatewayURL && isGatewayHTTP(provider.Endpoint)
+		disable := r.Cfg.PlatformCAConfigMap == "" && provider.Endpoint == internalGatewayURL && isGatewayHTTP(target)
+		if !enable && !disable {
+			return nil
+		}
+		// Reject stale writes when the Portal edited the list concurrently.
+		patch := client.MergeFromWithOptions(tmpl.DeepCopy(), client.MergeFromWithOptimisticLock{})
+		tmpl.Spec.Providers[i].Endpoint = target
+		if err := r.Patch(ctx, &tmpl, patch); err != nil {
+			return fmt.Errorf("update cubestack provider endpoint: %w", err)
+		}
+		return nil
+	}
+	return nil
 }
 
 // userIdentityObjects names the per-user identity: what

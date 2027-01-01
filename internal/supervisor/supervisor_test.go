@@ -3,9 +3,14 @@ package supervisor
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -875,6 +880,81 @@ func TestGatewayCrashSignalsRespawn(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("waitCh not signaled after gateway child exited")
+	}
+}
+
+func TestGatewayReloadsProjectedCA(t *testing.T) {
+	bundle := func() []byte {
+		t.Helper()
+		pub, key, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ca := &x509.Certificate{
+			SerialNumber: big.NewInt(1), IsCA: true, BasicConstraintsValid: true,
+			KeyUsage: x509.KeyUsageCertSign, NotAfter: time.Now().Add(time.Hour),
+		}
+		der, err := x509.CreateCertificate(rand.Reader, ca, ca, pub, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "ca.crt")
+	t.Setenv("NODE_EXTRA_CA_CERTS", path)
+	cfg := LoadFromEnv()
+	cfg.GatewayCmd = []string{"sleep", "60"}
+	s := New(cfg)
+	defer s.stopGateway()
+	// Simulate kubelet replacing the symlink target between polls.
+	project := func(data []byte) {
+		t.Helper()
+		tmp := filepath.Join(dir, "next")
+		if err := os.WriteFile(tmp, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(tmp, filepath.Join(dir, "bundle")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink("bundle", path); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ensureGateway(t.Context()); err == nil || s.cmd != nil {
+		t.Fatal("started with a missing CA")
+	}
+	first := bundle()
+	project(first)
+	if err := s.ensureGateway(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	before := s.cmd
+	s.devicePaired = true
+	project(first)
+	if err := s.ensureGateway(t.Context()); err != nil || s.cmd != before {
+		t.Fatalf("same CA should keep the child: %v", err)
+	}
+	project([]byte("bad certificate"))
+	if err := s.ensureGateway(t.Context()); err == nil || s.cmd != before {
+		t.Fatal("invalid CA must be reported without stopping the running gateway")
+	}
+	if !s.devicePaired {
+		t.Fatal("keeping the same child should preserve its pairing check")
+	}
+	project(bundle())
+	if err := s.ensureGateway(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	after := s.cmd
+	if after == nil || after == before || before.ProcessState == nil {
+		t.Fatal("CA rotation did not reap and replace the child")
+	}
+	if s.devicePaired {
+		t.Fatal("the replacement child must recheck device pairing")
+	}
+	if err := s.ensureGateway(t.Context()); err != nil || s.cmd != after {
+		t.Fatalf("unexpected second restart: %v", err)
 	}
 }
 

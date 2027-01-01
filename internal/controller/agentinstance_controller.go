@@ -127,6 +127,7 @@ func (r *AgentInstanceReconciler) Reconcile(ctx context.Context, req reconcile.R
 		DataStorageClassName: r.Cfg.AgentDataStorageClass,
 		NodeSelector:         r.Cfg.AgentNodeSelector,
 		Tolerations:          r.Cfg.AgentTolerations,
+		PlatformCAConfigMap:  r.Cfg.PlatformCAConfigMap,
 	}
 	// Dual-kubeconfig (design §5.3 / issue #19 Option B): the agent's default
 	// kubectl must run with the USER's own credentials, so the per-user
@@ -580,9 +581,8 @@ func (r *AgentInstanceReconciler) ensureService(ctx context.Context, svc *corev1
 
 // instanceSecurity captures the Pod spec fields that are both immutable after
 // creation and part of the design §6 minimum-privilege baseline: identity,
-// image (and its pull policy), security contexts, resource limits and
-// secret-backed volumes (the kubeconfig mounts -- immutable and
-// identity-bearing). Config-derived fields (other env, non-secret mounts,
+// image (and its pull policy), security contexts, resource limits, kubeconfig
+// Secrets and the platform CA volume. Other config fields (env, mounts,
 // probes) are deliberately excluded: the supervisor applies config changes in
 // place, so those must never trigger a Pod delete.
 type instanceSecurity struct {
@@ -591,6 +591,9 @@ type instanceSecurity struct {
 	Containers         map[string]containerSecurity
 	InitContainers     map[string]containerSecurity
 	SecretVolumes      map[string]string
+	// Only changing the volume source requires a new Pod. The supervisor
+	// reloads certificate changes within the same ConfigMap.
+	PlatformCAConfigMap string
 	// KubeconfigRevision is the agent Pod's kubeconfig Secret resourceVersion
 	// digest (annotation), so an in-place Secret content change recreates the
 	// Pod even though the Secret name is unchanged (SubPath mounts do not
@@ -625,6 +628,9 @@ func securityFingerprint(pod *corev1.Pod) instanceSecurity {
 	for _, v := range pod.Spec.Volumes {
 		if v.Secret != nil {
 			f.SecretVolumes[v.Name] = v.Secret.SecretName
+		}
+		if v.Name == k8s.PlatformCAVolume && v.ConfigMap != nil {
+			f.PlatformCAConfigMap = v.ConfigMap.Name
 		}
 	}
 	return f

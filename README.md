@@ -322,6 +322,37 @@ The first message provisions the instance if the user has none yet -- the Portal
 shows the assistant as thinking while the identity is minted and the gateway
 becomes ready -- then streams tool calls and the answer back.
 
+### CubeStack internal HTTPS gateway
+
+CubeStack sets the following Helm values when it enables Gateway TLS. A
+standalone installation leaves the CA mount disabled and the gateway URL empty.
+
+```yaml
+platformCA:
+  enabled: true
+  configMapName: cubestack-platform-ca
+agents:
+  platformGatewayUrl: https://cubestack-gateway-internal.envoy-gateway-system.svc/v1
+```
+
+The platform must publish the CA certificates as PEM under `ca.crt` in the
+named ConfigMap in the release namespace before enabling the mount. Keep
+private keys in the issuing namespace. Each agent mounts the directory
+read-only and sets `NODE_EXTRA_CA_CERTS=/etc/cubestack-ca/ca.crt`. Enabling,
+disabling or renaming the mount replaces existing agent Pods once. After
+kubelet projects new certificate contents, the supervisor detects the change
+on its 10-second poll and restarts just the OpenClaw process. The Pod, IP
+and workspace PVC stay in place. In-flight requests may need to be retried.
+
+The operator updates the `cubestack` provider on `AgentTemplate/cubepilot`
+when its old endpoint points to an HTTP Service in `envoy-gateway-system`.
+The template keeps its models, credentials, default selection and other
+providers, including `cubestack-private`. To disable TLS, set
+`platformCA.enabled=false` and supply the discovered public Gateway HTTP
+Service URL including `/v1` in `agents.platformGatewayUrl`. Only the exact
+internal HTTPS endpoint above migrates back. Wait until the agents use the
+HTTP URL and no Pod references the CA mount before removing the ConfigMap.
+
 ## Uninstall
 
 `make undeploy` is two commands:

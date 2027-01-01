@@ -13,6 +13,12 @@ import (
 func int64Ptr(v int64) *int64 { return &v }
 func boolPtr(v bool) *bool    { return &v }
 
+// PlatformCAVolume identifies the agent's optional public certificate mount.
+const PlatformCAVolume = "platform-ca"
+
+// NodeExtraCACertsEnv names the startup-only Node.js trust bundle setting.
+const NodeExtraCACertsEnv = "NODE_EXTRA_CA_CERTS"
+
 // AgentSpec carries the inputs shared by the per-user agent resources. The
 // user identity is passed per call (each resource builder takes a user).
 type AgentSpec struct {
@@ -36,6 +42,8 @@ type AgentSpec struct {
 	// secondary discovery mount, never the default (issue #100 removed the
 	// placeholder-identity fallback).
 	UserKubeconfigSecret string
+	// PlatformCAConfigMap names the optional CA bundle in the Pod namespace.
+	PlatformCAConfigMap string
 	// LogLevel is the supervisor's CUBEPILOT_LOG_LEVEL inside the Pod. It
 	// comes from the operator's AgentLogLevel, not its own LogLevel.
 	LogLevel int
@@ -152,7 +160,7 @@ func (s AgentSpec) PodFor(name, instance, pvcName, svcName string) *corev1.Pod {
 	if instance != "" {
 		labels[AgentLabelUser] = instance
 	}
-	return &corev1.Pod{
+	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      name,
 			Namespace: s.Namespace,
@@ -210,7 +218,7 @@ func (s AgentSpec) PodFor(name, instance, pvcName, svcName string) *corev1.Pod {
 			Containers: []corev1.Container{{
 				// The supervisor is pid 1: it pulls the resolved agent config (internal API) and runs
 				// the OpenClaw gateway as a child. The gateway reloads its own config, so a config
-				// change never restarts it -- only a crashed child is respawned (never a pod delete).
+				// change needs no restart. A CA rotation respawns just the child.
 				Name:            "supervisor",
 				Image:           s.Image,
 				ImagePullPolicy: s.PullPolicy,
@@ -353,4 +361,22 @@ func (s AgentSpec) PodFor(name, instance, pvcName, svcName string) *corev1.Pod {
 			},
 		},
 	}
+	if s.PlatformCAConfigMap != "" {
+		// A directory mount follows kubelet's atomic ConfigMap updates. A
+		// subPath mount would keep the old CA until the Pod was replaced.
+		const dir = "/etc/cubestack-ca"
+		pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{
+			Name: PlatformCAVolume,
+			VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
+				LocalObjectReference: corev1.LocalObjectReference{Name: s.PlatformCAConfigMap},
+				Items:                []corev1.KeyToPath{{Key: "ca.crt", Path: "ca.crt"}},
+			}},
+		})
+		supervisor := &pod.Spec.Containers[0]
+		supervisor.VolumeMounts = append(supervisor.VolumeMounts, corev1.VolumeMount{
+			Name: PlatformCAVolume, MountPath: dir, ReadOnly: true,
+		})
+		supervisor.Env = append(supervisor.Env, corev1.EnvVar{Name: NodeExtraCACertsEnv, Value: dir + "/ca.crt"})
+	}
+	return pod
 }

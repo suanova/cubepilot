@@ -49,6 +49,22 @@ func TestLoadLLMDefaultsFromEnv(t *testing.T) {
 	}
 }
 
+func TestLoadPlatformGateway(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		var ca, endpoint string
+		if enabled {
+			ca = "cubestack-platform-ca"
+			endpoint = "https://cubestack-gateway-internal.envoy-gateway-system.svc/v1"
+		}
+		t.Setenv("CUBEPILOT_PLATFORM_CA_CONFIG_MAP", ca)
+		t.Setenv("CUBEPILOT_PLATFORM_GATEWAY_URL", endpoint)
+		cfg := Load()
+		if cfg.PlatformCAConfigMap != ca || cfg.PlatformGatewayURL != endpoint {
+			t.Fatalf("enabled=%t: got CA %q, endpoint %q", enabled, cfg.PlatformCAConfigMap, cfg.PlatformGatewayURL)
+		}
+	}
+}
+
 // TestLoadAgentImagePullPolicy verifies the env override reaches the config.
 func TestLoadAgentImagePullPolicy(t *testing.T) {
 	t.Setenv("CUBEPILOT_AGENT_IMAGE_PULL_POLICY", "Always")

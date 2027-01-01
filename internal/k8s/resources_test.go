@@ -73,6 +73,46 @@ func TestAgentPodSchedulingDefault(t *testing.T) {
 	}
 }
 
+func TestAgentPodPlatformCA(t *testing.T) {
+	for _, configMap := range []string{"", "platform-trust"} {
+		spec := testAgentSpec()
+		spec.PlatformCAConfigMap = configMap
+		pod := spec.Pod("alice")
+		var volume, mount, env bool
+		for _, v := range pod.Spec.Volumes {
+			if v.Name == PlatformCAVolume {
+				volume = true
+				cm := v.ConfigMap
+				if cm == nil || cm.Name != configMap || len(cm.Items) != 1 ||
+					cm.Items[0].Key != "ca.crt" || cm.Items[0].Path != "ca.crt" {
+					t.Fatalf("unexpected CA projection: %+v", cm)
+				}
+			}
+		}
+		c := containerByName(t, pod, "supervisor")
+		for _, m := range c.VolumeMounts {
+			if m.Name == PlatformCAVolume {
+				mount = true
+				if !m.ReadOnly || m.MountPath != "/etc/cubestack-ca" || m.SubPath != "" {
+					t.Fatalf("expected a read-only directory mount, got %+v", m)
+				}
+			}
+		}
+		for _, e := range c.Env {
+			if e.Name == "NODE_EXTRA_CA_CERTS" {
+				env = true
+				if e.Value != "/etc/cubestack-ca/ca.crt" {
+					t.Fatalf("unexpected CA path %q", e.Value)
+				}
+			}
+		}
+		enabled := configMap != ""
+		if volume != enabled || mount != enabled || env != enabled {
+			t.Fatalf("CA enabled=%v, volume=%v mount=%v env=%v", enabled, volume, mount, env)
+		}
+	}
+}
+
 // containerByName returns the named container from the rendered pod.
 func containerByName(t *testing.T, pod *corev1.Pod, name string) corev1.Container {
 	t.Helper()
