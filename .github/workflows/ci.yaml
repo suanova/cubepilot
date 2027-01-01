@@ -80,7 +80,7 @@ jobs:
 
       - name: golangci-lint
         if: steps.changes.outputs.code == 'true' || github.event_name == 'workflow_dispatch'
-        uses: golangci/golangci-lint-action@v9
+        uses: golangci/golangci-lint-action@v10
         with:
           version: v2.13.2
           # .golangci.yaml targets the module's Go 1.26; the v2 prebuilt binary
